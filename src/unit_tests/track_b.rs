@@ -701,7 +701,9 @@ fn f2_ended_then_seek_credits_then_unload_resets_movie_offset_without_double_cou
         }
         Request { url, .. } if url.contains("/api/datastorePut") => {
             future::ok(Box::new(crate::types::api::APIResult::Ok(
-                crate::types::api::SuccessResponse { success: true },
+                crate::types::api::SuccessResponse {
+                    success: crate::types::True {},
+                },
             )) as Box<dyn Any + Send>)
             .boxed_env()
         }
