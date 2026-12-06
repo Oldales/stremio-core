@@ -123,12 +123,17 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
     fn update(&mut self, msg: &Msg, ctx: &Ctx) -> Effects {
         match msg {
             Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)) => {
-                self.settings_update_generation += 1;
-                self.prev_settings = None;
-                self.probing = true;
+                let non_disruptive = self.settings.is_ready();
+                let save_in_flight = self.prev_settings.is_some();
+                if !non_disruptive {
+                    self.settings_update_generation += 1;
+                    self.prev_settings = None;
+                }
+                if !save_in_flight {
+                    self.probing = true;
+                }
                 self.cache_root_update_generation += 1;
                 self.cache_root_update = None;
-                let non_disruptive = self.settings.is_ready();
                 let (
                     settings_effects,
                     network_info_effects,
@@ -200,6 +205,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 if self.prev_settings.is_none() {
                     self.prev_settings = self.settings.ready().cloned();
                 }
+                self.probing = false;
                 let settings_effects =
                     eq_update(&mut self.settings, Loadable::Ready(settings.to_owned()));
                 let remote_url_effects =

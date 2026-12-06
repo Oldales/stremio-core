@@ -117,7 +117,9 @@ impl<E: Env + 'static> Analytics<E> {
                     send_events_batch_to_api::<E>(&batch)
                         .map(|result| match result {
                             Ok(APIResult::Err(error)) if error.code != 1 => Err(()),
-                            Err(EnvError::Fetch(_)) | Err(EnvError::Serde(_)) => Err(()),
+                            Err(EnvError::Fetch(_))
+                            | Err(EnvError::FetchTimeout(_))
+                            | Err(EnvError::Serde(_)) => Err(()),
                             _ => Ok(()),
                         })
                         .then(enclose!((self.state => state) move |result| async move {

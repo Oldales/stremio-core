@@ -22,6 +22,8 @@ pub use conditional_types::{ConditionalSend, EnvFuture, EnvFutureExt};
 pub enum EnvError {
     /// Error returned on [`Env::fetch`]
     Fetch(String),
+    /// Request timed out before completion
+    FetchTimeout(String),
     AddonTransport(String),
     /// Serde error when serializing
     Serde(String),
@@ -37,6 +39,7 @@ impl EnvError {
     pub fn message(&self) -> String {
         match &self {
             EnvError::Fetch(message) => format!("Failed to fetch: {message}"),
+            EnvError::FetchTimeout(message) => format!("Request timed out: {message}"),
             EnvError::AddonTransport(message) => format!("Addon protocol violation: {message}"),
             EnvError::Serde(message) => format!("Serialization error: {message}"),
             EnvError::StorageUnavailable => "Storage is not available".to_owned(),
@@ -62,6 +65,7 @@ impl EnvError {
             EnvError::StorageSchemaVersionUpgrade(_) => 6,
             EnvError::StorageReadError(_) => 7,
             EnvError::StorageWriteError(_) => 8,
+            EnvError::FetchTimeout(_) => 9,
             EnvError::Other(_) => 1001,
         }
     }

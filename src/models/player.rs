@@ -153,6 +153,9 @@ pub struct Player {
     /// Tracks whether the configured streaming server responded to `/settings`.
     #[serde(skip)]
     pub streaming_server_ready: bool,
+    /// Last streaming server URL observed by Player, so URL changes reset readiness.
+    #[serde(skip)]
+    pub streaming_server_url: Option<Url>,
 }
 
 impl<E: Env + 'static> UpdateWithCtx<E> for Player {
@@ -198,6 +201,11 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     .as_ref()
                     .and_then(|selected| selected.stream_request.as_ref())
                     .map(|stream_request| stream_request.path.id.as_str());
+                let prev_meta_path = self
+                    .selected
+                    .as_ref()
+                    .and_then(|selected| selected.meta_request.as_ref())
+                    .map(|meta_request| &meta_request.path);
                 let item_state_update_effects = if (self
                     .selected
                     .as_ref()
@@ -220,6 +228,8 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                         &self.meta_item,
                         &self.watched,
                         prev_video_id,
+                        ctx.profile.auth_key(),
+                        prev_meta_path,
                         false,
                     );
                     match &self.library_item {
@@ -264,6 +274,13 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     stream_state_update(&mut self.stream_state, &self.selected, &ctx.streams);
                 let video_params_effects = eq_update(&mut self.video_params, None);
 
+                if self.streaming_server_url.as_ref()
+                    != Some(&ctx.profile.settings.streaming_server_url)
+                {
+                    self.streaming_server_url =
+                        Some(ctx.profile.settings.streaming_server_url.to_owned());
+                    self.streaming_server_ready = false;
+                }
                 let stream_effects = stream_update(
                     &mut self.stream,
                     self.selected.as_ref(),
@@ -444,6 +461,11 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     .as_ref()
                     .and_then(|selected| selected.stream_request.as_ref())
                     .map(|stream_request| stream_request.path.id.as_str());
+                let selected_meta_path = self
+                    .selected
+                    .as_ref()
+                    .and_then(|selected| selected.meta_request.as_ref())
+                    .map(|meta_request| &meta_request.path);
                 let item_state_update_effects = if self.ended
                     && !self.marked_video_as_watched
                     && self.marked_season_as_watched.is_none()
@@ -458,6 +480,8 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                         &self.meta_item,
                         &self.watched,
                         selected_video_id,
+                        ctx.profile.auth_key(),
+                        selected_meta_path,
                         false,
                     )
                 };
@@ -598,6 +622,9 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     // };
                     time.clone_into(&mut library_item.state.time_offset);
                     duration.clone_into(&mut library_item.state.duration);
+                    // Seeking after Ended resumes active playback state so replay
+                    // and Unload state reconciliation still run cleanly.
+                    self.ended = false;
                     // No need to check and flag the library item as watched,
                     // seeking does not update the time_watched!
 
@@ -936,6 +963,11 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                         .as_ref()
                         .and_then(|selected| selected.stream_request.as_ref())
                         .map(|stream_request| stream_request.path.id.as_str());
+                    let selected_meta_path = self
+                        .selected
+                        .as_ref()
+                        .and_then(|selected| selected.meta_request.as_ref())
+                        .map(|meta_request| &meta_request.path);
                     let item_effects = item_state_update::<E>(
                         &mut self.library_item,
                         self.next_video.as_ref(),
@@ -944,6 +976,8 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                         &self.meta_item,
                         &self.watched,
                         selected_video_id,
+                        ctx.profile.auth_key(),
+                        selected_meta_path,
                         true,
                     );
                     self.marked_video_as_watched = false;
@@ -1273,6 +1307,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
             Msg::Internal(Internal::StreamingServerSettingsResult(url, result))
                 if *url == ctx.profile.settings.streaming_server_url =>
             {
+                self.streaming_server_url = Some(url.to_owned());
                 let next_ready = result.is_ok();
                 if self.streaming_server_ready != next_ready {
                     self.streaming_server_ready = next_ready;
@@ -1290,6 +1325,25 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                 if let Some(analytics_context) = &mut self.analytics_context {
                     analytics_context.has_trakt = ctx.profile.has_trakt::<E>();
                 };
+                let stream_effects = if self.streaming_server_url.as_ref()
+                    != Some(&ctx.profile.settings.streaming_server_url)
+                {
+                    self.streaming_server_url =
+                        Some(ctx.profile.settings.streaming_server_url.to_owned());
+                    if self.streaming_server_ready {
+                        self.streaming_server_ready = false;
+                        stream_update(
+                            &mut self.stream,
+                            self.selected.as_ref(),
+                            &ctx.profile.settings.streaming_server_url,
+                            self.streaming_server_ready,
+                        )
+                    } else {
+                        Effects::none().unchanged()
+                    }
+                } else {
+                    Effects::none().unchanged()
+                };
                 let subtitles_effects = subtitles_update::<E>(
                     &mut self.subtitles,
                     &self.selected,
@@ -1302,7 +1356,9 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                 } else {
                     Effects::none().unchanged()
                 };
-                subtitles_effects.join(auto_sync_effects)
+                stream_effects
+                    .join(subtitles_effects)
+                    .join(auto_sync_effects)
             }
             _ => Effects::none().unchanged(),
         };
@@ -1426,7 +1482,7 @@ fn push_to_library<E: Env + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn item_state_update<E: Env>(
+fn item_state_update<E: Env + 'static>(
     library_item: &mut Option<LibraryItem>,
     next_video: Option<&Video>,
     marked_video_as_watched: bool,
@@ -1434,12 +1490,15 @@ fn item_state_update<E: Env>(
     meta_item: &Option<ResourceLoadable<MetaItem>>,
     watched: &Option<WatchedBitField>,
     selected_video_id: Option<&str>,
+    auth_key: Option<&AuthKey>,
+    meta_path: Option<&ResourcePath>,
     ended: bool,
 ) -> Effects {
     let meta_item = meta_item
         .as_ref()
         .and_then(|meta_item| meta_item.content.as_ref())
         .and_then(|content| content.ready());
+    let mut should_send_watched = false;
     match (library_item, marked_season_as_watched, meta_item) {
         (Some(library_item), _, _) if library_item.is_live() => {
             library_item.state.time_offset = 0;
@@ -1475,6 +1534,7 @@ fn item_state_update<E: Env>(
                     watched_bit_field.set_video(video_id, true);
                     library_item.state.watched = Some(watched_bit_field.into());
                 }
+                should_send_watched = true;
             }
             library_item.state.time_offset = 0;
             if let Some(next_video) = next_video {
@@ -1483,7 +1543,12 @@ fn item_state_update<E: Env>(
         }
         _ => {}
     };
-    Effects::none().unchanged()
+    match (should_send_watched, auth_key, meta_path) {
+        (true, Some(auth_key), Some(meta_path)) => {
+            Effects::one(send_watched::<E>(auth_key.to_owned(), meta_path)).unchanged()
+        }
+        _ => Effects::none().unchanged(),
+    }
 }
 
 fn stream_state_update(

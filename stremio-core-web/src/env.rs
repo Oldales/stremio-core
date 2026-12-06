@@ -1,5 +1,7 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
+    rc::Rc,
     sync::{OnceLock, RwLock},
     time::Duration,
 };
@@ -34,17 +36,21 @@ use crate::{event::UIEvent, model::WebModel};
 const UNKNOWN_ERROR: &str = "Unknown Error";
 const INSTALLATION_ID_STORAGE_KEY: &str = "installation_id";
 const MAX_FETCH_TEXT_BYTES: usize = 4 * 1024 * 1024;
-const FETCH_TIMEOUT_MS: i32 = 20_000;
+const FETCH_TIMEOUT_MS: i32 = 60_000;
 
 struct FetchTimeoutGuard {
     handle: i32,
+    timed_out: Rc<Cell<bool>>,
     _closure: Closure<dyn FnMut()>,
 }
 
 impl FetchTimeoutGuard {
     fn new(controller: &web_sys::AbortController, timeout_ms: i32) -> Option<Self> {
         let controller = controller.clone();
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_flag = Rc::clone(&timed_out);
         let closure = Closure::wrap(Box::new(move || {
+            timed_out_flag.set(true);
             controller.abort();
         }) as Box<dyn FnMut()>);
         let handle = global()
@@ -55,8 +61,13 @@ impl FetchTimeoutGuard {
             .ok()?;
         Some(Self {
             handle,
+            timed_out,
             _closure: closure,
         })
+    }
+
+    fn is_timed_out(&self) -> bool {
+        self.timed_out.get()
     }
 }
 
@@ -364,9 +375,15 @@ impl Env for WebEnv {
 
         let promise = global().fetch_with_request(&request);
         async move {
-            let _timeout_guard = timeout_guard;
+            let timeout_guard = timeout_guard;
             let js_fut = JsFuture::from(promise);
             let resp = js_fut.await.map_err(|error| {
+                if timeout_guard
+                    .as_ref()
+                    .is_some_and(FetchTimeoutGuard::is_timed_out)
+                {
+                    return EnvError::FetchTimeout(format!("{}s", FETCH_TIMEOUT_MS / 1000));
+                }
                 tracing::error!(
                     "{:?}\n Method: {} Url: {} {body_nobody}",
                     error
@@ -410,6 +427,12 @@ impl Env for WebEnv {
                     .expect("WebEnv::fetch: Response text failed to be retrieved"),
             )
             .map_err(|error| {
+                if timeout_guard
+                    .as_ref()
+                    .is_some_and(FetchTimeoutGuard::is_timed_out)
+                {
+                    return EnvError::FetchTimeout(format!("{}s", FETCH_TIMEOUT_MS / 1000));
+                }
                 EnvError::Fetch(
                     error
                         .dyn_into::<js_sys::Error>()
@@ -456,10 +479,20 @@ impl Env for WebEnv {
 
         let promise = global().fetch_with_request(&request);
         async move {
-            let _timeout_guard = timeout_guard;
+            let timeout_guard = timeout_guard;
+            let map_timeout_or_fetch = |error| {
+                if timeout_guard
+                    .as_ref()
+                    .is_some_and(FetchTimeoutGuard::is_timed_out)
+                {
+                    EnvError::FetchTimeout(format!("{}s", FETCH_TIMEOUT_MS / 1000))
+                } else {
+                    js_fetch_error(error)
+                }
+            };
             let resp = JsFuture::from(promise)
                 .await
-                .map_err(js_fetch_error)?
+                .map_err(&map_timeout_or_fetch)?
                 .dyn_into::<web_sys::Response>()
                 .map_err(js_fetch_error)?;
             let status = resp.status();
@@ -471,7 +504,7 @@ impl Env for WebEnv {
             }
             let text = JsFuture::from(resp.text().map_err(js_fetch_error)?)
                 .await
-                .map_err(js_fetch_error)?
+                .map_err(&map_timeout_or_fetch)?
                 .dyn_into::<js_sys::JsString>()
                 .map_err(js_fetch_error)?;
             if text.length() as usize > MAX_FETCH_TEXT_BYTES {

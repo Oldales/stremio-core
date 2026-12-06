@@ -660,3 +660,298 @@ fn f7_failed_update_settings_preserves_server_state_and_ready_reload_is_non_disr
         );
     }
 }
+
+#[test]
+fn f2_ended_then_seek_credits_then_unload_resets_movie_offset_without_double_count() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let watched_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watched_requests_handler = std::sync::Arc::clone(&watched_requests);
+
+    #[derive(Model, Default, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        player: Player,
+    }
+
+    *FETCH_HANDLER.write().unwrap() = Box::new(move |request: Request| match request {
+        Request { url, .. } if url.ends_with("/meta/movie/tt_m2.json") => future::ok(Box::new(
+            ResourceResponse::Meta {
+                meta: MetaItem {
+                    preview: MetaItemPreview {
+                        id: "tt_m2".to_owned(),
+                        r#type: "movie".to_owned(),
+                        name: "Movie 2".to_owned(),
+                        ..Default::default()
+                    },
+                    videos: vec![],
+                },
+            },
+        )
+            as Box<dyn Any + Send>)
+        .boxed_env(),
+        Request { url, .. } if url.ends_with("/api/send") => {
+            watched_requests_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            future::ok(Box::new(crate::types::rating::RatingSendResponse {
+                message: "ok".to_owned(),
+                rating: None,
+                action: None,
+            }) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } if url.contains("/api/datastorePut") => {
+            future::ok(Box::new(crate::types::api::APIResult::Ok(
+                crate::types::api::SuccessResponse { success: true },
+            )) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } => {
+            future::err(EnvError::Fetch(format!("stubbed: {url}"))).boxed_env()
+        }
+    });
+
+    let addon = test_addon("https://addon.test/manifest.json", "addon");
+    let mut ctx = Ctx::default();
+    ctx.profile.auth = Some(Auth {
+        key: AuthKey("auth_key_1".to_owned()),
+        user: test_user("u1"),
+    });
+    ctx.profile.addons = vec![addon];
+
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(
+        TestModel {
+            ctx,
+            player: Player::default(),
+        },
+        vec![],
+        1000,
+    );
+
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: Stream {
+                    source: StreamSource::Url {
+                        url: Url::parse("https://cdn.test/m2.mp4").unwrap(),
+                    },
+                    name: None,
+                    description: None,
+                    thumbnail: None,
+                    subtitles: vec![],
+                    behavior_hints: Default::default(),
+                },
+                stream_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "movie", "tt_m2"),
+                }),
+                meta_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(META_RESOURCE_NAME, "movie", "tt_m2"),
+                }),
+                subtitles_path: None,
+            }))),
+        });
+    });
+
+    // Movie ends early (at 80%), then a trailing credits Seek(95%) arrives before Unload.
+    // Core must mark watched once, send_watched once, and leave time_offset == 0 after Unload.
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 800_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Ended),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 950_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+
+    let model = runtime.model().unwrap();
+    let item = model.ctx.library.items.get("tt_m2").expect("saved movie");
+    assert_eq!(item.state.times_watched, 1, "must not double-count");
+    assert_eq!(item.state.flagged_watched, 1);
+    assert_eq!(
+        item.state.time_offset, 0,
+        "Unload after Ended + credits Seek must reset movie time_offset to 0"
+    );
+    assert_eq!(
+        watched_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Ended completion must emit send_watched once when unflagged"
+    );
+}
+
+#[test]
+fn f4_profile_changed_url_resets_streaming_server_ready() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let mut ctx = Ctx::default();
+    let mut player = Player::default();
+    let mut req_headers = HashMap::new();
+    req_headers.insert("Referer".to_owned(), "https://ref.test".to_owned());
+    let direct_stream = Stream {
+        source: StreamSource::Url {
+            url: Url::parse("https://cdn.test/video.mp4").unwrap(),
+        },
+        name: None,
+        description: None,
+        thumbnail: None,
+        subtitles: vec![],
+        behavior_hints: StreamBehaviorHints {
+            proxy_headers: Some(StreamProxyHeaders {
+                request: req_headers,
+                response: HashMap::new(),
+            }),
+            ..Default::default()
+        },
+    };
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut player,
+        &Msg::Action(Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+            stream: direct_stream,
+            stream_request: None,
+            meta_request: None,
+            subtitles_path: None,
+        })))),
+        &ctx,
+    );
+    // Mark current server ready -> direct stream gets proxied.
+    let old_url = ctx.profile.settings.streaming_server_url.clone();
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut player,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            old_url.clone(),
+            Ok(SettingsResponse {
+                base_url: old_url,
+                values: StreamingServerSettings {
+                    app_path: String::new(),
+                    cache_root: String::new(),
+                    server_version: "4.20.17".to_owned(),
+                    cache_size: None,
+                    bt_max_connections: 55,
+                    bt_handshake_timeout: 20000,
+                    bt_request_timeout: 4000,
+                    bt_download_speed_soft_limit: 0.0,
+                    bt_download_speed_hard_limit: 0.0,
+                    bt_min_peers_for_stable: 5,
+                    proxy_streams_enabled: false,
+                    remote_https: None,
+                    transcode_profile: None,
+                },
+                options: vec![],
+            }),
+        )),
+        &ctx,
+    );
+    assert!(player.streaming_server_ready);
+
+    // Change profile streaming_server_url -> ProfileChanged must reset streaming_server_ready
+    // and reconvert direct proxyHeaders stream back to raw URL until new server responds.
+    ctx.profile.settings.streaming_server_url = Url::parse("http://192.168.1.99:11470").unwrap();
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut player,
+        &Msg::Internal(Internal::ProfileChanged),
+        &ctx,
+    );
+    assert!(!player.streaming_server_ready);
+    let Loadable::Ready((_, converted)) = player.stream.as_ref().unwrap() else {
+        panic!("expected ready stream");
+    };
+    assert_eq!(
+        converted.source,
+        ConvertedStreamSource::Url {
+            url: Url::parse("https://cdn.test/video.mp4").unwrap()
+        }
+    );
+}
+
+#[test]
+fn f6_env_error_fetch_timeout_code_9() {
+    let err = EnvError::FetchTimeout("60s".to_owned());
+    assert_eq!(err.code(), 9);
+    assert_eq!(err.message(), "Request timed out: 60s");
+}
+
+#[test]
+fn f7_stale_probe_does_not_clobber_inflight_update_settings() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let ctx = Ctx::default();
+    let url = ctx.profile.settings.streaming_server_url.clone();
+    let old_settings = StreamingServerSettings {
+        app_path: String::new(),
+        cache_root: "/cache".to_owned(),
+        server_version: "4.20.17".to_owned(),
+        cache_size: Some(2_000_000_000.0),
+        bt_max_connections: 55,
+        bt_handshake_timeout: 20000,
+        bt_request_timeout: 4000,
+        bt_download_speed_soft_limit: 0.0,
+        bt_download_speed_hard_limit: 0.0,
+        bt_min_peers_for_stable: 5,
+        proxy_streams_enabled: false,
+        remote_https: None,
+        transcode_profile: None,
+    };
+    let (mut server, _) = StreamingServer::new::<TestEnv>(&ctx.profile);
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            Ok(SettingsResponse {
+                base_url: url.clone(),
+                values: old_settings.clone(),
+                options: vec![],
+            }),
+        )),
+        &ctx,
+    );
+    // Start a non-disruptive Reload (sets probing = true), then user saves new settings before probe returns.
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)),
+        &ctx,
+    );
+    let mut updated = old_settings.clone();
+    updated.bt_max_connections = 88;
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(
+            ActionStreamingServer::UpdateSettings(updated),
+        )),
+        &ctx,
+    );
+    // Stale probe arrives with old_settings (55) while save (88) is in flight -> must be ignored.
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            Ok(SettingsResponse {
+                base_url: url,
+                values: old_settings,
+                options: vec![],
+            }),
+        )),
+        &ctx,
+    );
+    assert_eq!(
+        server.settings.ready().unwrap().bt_max_connections,
+        88,
+        "Stale get_settings probe must not overwrite in-flight UpdateSettings"
+    );
+}
