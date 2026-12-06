@@ -11,6 +11,7 @@ fn profile() {
                 master_key: None,
                 addons: vec![],
                 addons_locked: false,
+                addons_loading: false,
                 settings: Settings::default(),
                 inactive_settings: Default::default(),
             },
@@ -19,6 +20,7 @@ fn profile() {
                 master_key: None,
                 addons: vec![],
                 addons_locked: false,
+                addons_loading: false,
                 settings: Settings::default(),
                 inactive_settings: Default::default(),
             },
@@ -70,6 +72,7 @@ fn profile() {
             master_key: None,
             addons: vec![],
             addons_locked: false,
+            addons_loading: false,
             settings: Settings::default(),
             inactive_settings: Default::default(),
         }

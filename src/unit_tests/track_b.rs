@@ -11,7 +11,7 @@ use crate::{
     models::{
         catalogs_with_extra::{CatalogsWithExtra, Selected as CatalogsSelected},
         common::Loadable,
-        ctx::{update_profile, Ctx, CtxStatus},
+        ctx::Ctx,
         player::{Player, Selected as PlayerSelected},
         streaming_server::{PlaybackDevice, StreamingServer},
     },
@@ -20,7 +20,7 @@ use crate::{
             Action, ActionCatalogsWithExtra, ActionLoad, ActionPlayer, ActionStreamingServer,
             Internal, Msg,
         },
-        EnvError, EnvFutureExt, Runtime, RuntimeAction, TryEnvFuture,
+        EnvError, EnvFutureExt, Runtime, RuntimeAction, TryEnvFuture, Update,
     },
     types::{
         addon::{
@@ -37,7 +37,7 @@ use crate::{
         streaming_server::{
             DeviceInfo, NetworkInfo, Settings as StreamingServerSettings, SettingsResponse,
         },
-        streams::{ConvertedStreamSource, StreamsBucket},
+        streams::ConvertedStreamSource,
     },
     unit_tests::{default_fetch_handler, Request, TestEnv, FETCH_HANDLER},
 };
@@ -325,7 +325,8 @@ fn f2_ended_and_credits_completion_align_without_double_count() {
 fn f3_profile_switch_isolation_and_addons_loading() {
     let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
     let adult_addon = test_addon("https://adult.test/manifest.json", "adult");
-    let mut profile = Profile {
+    let mut ctx = Ctx::default();
+    ctx.profile = Profile {
         auth: Some(Auth {
             key: AuthKey("k1".to_owned()),
             user: test_user("adult_uid"),
@@ -333,13 +334,10 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         addons: vec![adult_addon.clone()],
         ..Profile::default()
     };
-    let mut streams = StreamsBucket::default();
 
     // 1. Same-uid PIN unlock keeps addons intact and sets addons_loading = true.
-    let effects = update_profile::<TestEnv>(
-        &mut profile,
-        &mut streams,
-        &CtxStatus::Ready,
+    let effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
         &Msg::Internal(Internal::ProfileSwitched {
             auth: Auth {
                 key: AuthKey("k1_new".to_owned()),
@@ -349,19 +347,17 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         }),
     );
     assert!(effects.has_changed);
-    assert_eq!(profile.addons, vec![adult_addon.clone()]);
-    assert!(profile.addons_loading);
+    assert_eq!(ctx.profile.addons, vec![adult_addon.clone()]);
+    assert!(ctx.profile.addons_loading);
 
     // addons_loading must never serialize into localStorage["profile"] JSON.
-    let json = serde_json::to_string(&profile).unwrap();
+    let json = serde_json::to_string(&ctx.profile).unwrap();
     assert!(!json.contains("addonsLoading"));
 
     // 2. Different-uid switch (Adult -> Kids) clears addons immediately (no Adult->Kids leak)
     // and keeps addons_loading = true.
-    let effects = update_profile::<TestEnv>(
-        &mut profile,
-        &mut streams,
-        &CtxStatus::Ready,
+    let effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
         &Msg::Internal(Internal::ProfileSwitched {
             auth: Auth {
                 key: AuthKey("k_kids".to_owned()),
@@ -371,14 +367,15 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         }),
     );
     assert!(effects.has_changed);
-    assert!(profile.addons.is_empty(), "Adult addons must never leak to Kids");
-    assert!(profile.addons_loading);
+    assert!(
+        ctx.profile.addons.is_empty(),
+        "Adult addons must never leak to Kids"
+    );
+    assert!(ctx.profile.addons_loading);
 
     // 3. AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
-    let effects = update_profile::<TestEnv>(
-        &mut profile,
-        &mut streams,
-        &CtxStatus::Ready,
+    let effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
         &Msg::Internal(Internal::AddonsAPIResult(
             APIRequest::AddonCollectionGet {
                 auth_key: AuthKey("k_kids".to_owned()),
@@ -389,19 +386,17 @@ fn f3_profile_switch_isolation_and_addons_loading() {
             ))),
         )),
     );
-    assert!(!profile.addons_loading);
-    assert!(profile.addons_locked);
-    assert!(effects.has_changed, "Clearing addons_loading on Err must emit NewState");
+    assert!(!ctx.profile.addons_loading);
+    assert!(ctx.profile.addons_locked);
+    assert!(
+        effects.has_changed,
+        "Clearing addons_loading on Err must emit NewState"
+    );
 
     // 4. Logout clears addons_loading.
-    profile.addons_loading = true;
-    let _ = update_profile::<TestEnv>(
-        &mut profile,
-        &mut streams,
-        &CtxStatus::Ready,
-        &Msg::Internal(Internal::Logout(false)),
-    );
-    assert!(!profile.addons_loading);
+    ctx.profile.addons_loading = true;
+    let _ = <Ctx as Update<TestEnv>>::update(&mut ctx, &Msg::Internal(Internal::Logout(false)));
+    assert!(!ctx.profile.addons_loading);
 }
 
 #[test]
