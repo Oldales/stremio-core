@@ -601,11 +601,26 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
             })) => match (&self.selected, &mut self.library_item) {
                 (
                     // make sure we have a Selected
-                    Some(_selected),
+                    Some(selected),
                     Some(library_item),
                 ) => {
-                    // We might want to consider whether we want to update the LibraryItem for next video
-                    // like we do for TimeChanged
+                    let selected_video_id = if library_item.is_live() {
+                        Some(library_item.id.as_str())
+                    } else {
+                        selected
+                            .stream_request
+                            .as_ref()
+                            .map(|stream_request| stream_request.path.id.as_str())
+                    };
+                    let video_matches = match (&library_item.state.video_id, selected_video_id) {
+                        (Some(state_id), Some(selected_id)) => state_id.as_str() == selected_id,
+                        _ => true,
+                    };
+                    if !video_matches {
+                        // Do not stamp a seek from a finished or non-current episode onto
+                        // the next episode that `Ended` already advanced `library_item` to.
+                        return Effects::none().unchanged();
+                    }
 
                     // update the last_watched
                     library_item.state.last_watched = Some(E::now());
@@ -719,6 +734,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                             .saturating_add(library_item.state.time_watched);
                         library_item.state.time_watched = 0;
                         library_item.state.flagged_watched = 0;
+                        self.ended = false;
                     } else {
                         let time_watched = time.saturating_sub(library_item.state.time_offset);
                         library_item.state.time_watched =

@@ -517,7 +517,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
             }
             Msg::Internal(Internal::StreamingServerSettingsResult(url, result))
                 if self.selected.transport_url == *url
-                    && (self.settings.is_loading() || self.probing) =>
+                    && (self.settings.is_loading() || self.probing || result.is_err()) =>
             {
                 self.probing = false;
                 match result {
@@ -542,6 +542,8 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                             .join(remote_url_effects)
                     }
                     Err(error) => {
+                        self.prev_settings = None;
+                        self.settings_update_generation += 1;
                         let base_url_effects = eq_update(&mut self.base_url, None);
                         let remote_url_effects = eq_update(&mut self.remote_url, None);
                         let settings_options_effects =

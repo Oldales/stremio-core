@@ -960,3 +960,251 @@ fn f7_stale_probe_does_not_clobber_inflight_update_settings() {
         "Stale get_settings probe must not overwrite in-flight UpdateSettings"
     );
 }
+
+#[test]
+fn f2_series_ended_then_trailing_seek_and_unload_never_double_counts() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let watched_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watched_requests_handler = std::sync::Arc::clone(&watched_requests);
+
+    #[derive(Model, Default, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        player: Player,
+    }
+
+    *FETCH_HANDLER.write().unwrap() = Box::new(move |request: Request| match request {
+        Request { url, .. } if url.ends_with("/meta/series/tt_s2.json") => future::ok(Box::new(
+            ResourceResponse::Meta {
+                meta: MetaItem {
+                    preview: MetaItemPreview {
+                        id: "tt_s2".to_owned(),
+                        r#type: "series".to_owned(),
+                        name: "Series 2".to_owned(),
+                        ..Default::default()
+                    },
+                    videos: vec![
+                        Video {
+                            id: "tt_s2:1:1".to_owned(),
+                            title: "E1".to_owned(),
+                            released: None,
+                            overview: None,
+                            thumbnail: None,
+                            streams: vec![],
+                            series_info: Some(SeriesInfo {
+                                season: 1,
+                                episode: 1,
+                            }),
+                            epg_info: None,
+                            trailer_streams: vec![],
+                        },
+                        Video {
+                            id: "tt_s2:1:2".to_owned(),
+                            title: "E2".to_owned(),
+                            released: None,
+                            overview: None,
+                            thumbnail: None,
+                            streams: vec![],
+                            series_info: Some(SeriesInfo {
+                                season: 1,
+                                episode: 2,
+                            }),
+                            epg_info: None,
+                            trailer_streams: vec![],
+                        },
+                    ],
+                },
+            },
+        )
+            as Box<dyn Any + Send>)
+        .boxed_env(),
+        Request { url, .. } if url.ends_with("/api/send") => {
+            watched_requests_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            future::ok(Box::new(crate::types::rating::RatingSendResponse {
+                message: "ok".to_owned(),
+                rating: None,
+                action: None,
+            }) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } if url.contains("/api/datastorePut") => {
+            future::ok(Box::new(crate::types::api::APIResult::Ok(
+                crate::types::api::SuccessResponse {
+                    success: crate::types::True {},
+                },
+            )) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } => {
+            future::err(EnvError::Fetch(format!("stubbed: {url}"))).boxed_env()
+        }
+    });
+
+    let addon = test_addon("https://addon.test/manifest.json", "addon");
+    let mut ctx = Ctx::default();
+    ctx.profile.auth = Some(Auth {
+        key: AuthKey("auth_key_1".to_owned()),
+        user: test_user("u1"),
+    });
+    ctx.profile.addons = vec![addon];
+
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(
+        TestModel {
+            ctx,
+            player: Player::default(),
+        },
+        vec![],
+        1000,
+    );
+
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: Stream {
+                    source: StreamSource::Url {
+                        url: Url::parse("https://cdn.test/s2e1.mp4").unwrap(),
+                    },
+                    name: None,
+                    description: None,
+                    thumbnail: None,
+                    subtitles: vec![],
+                    behavior_hints: Default::default(),
+                },
+                stream_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "series", "tt_s2:1:1"),
+                }),
+                meta_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(META_RESOURCE_NAME, "series", "tt_s2"),
+                }),
+                subtitles_path: None,
+            }))),
+        });
+    });
+
+    // Episode 1 ends early -> advances library_item to Episode 2 (time_offset = 1, flagged = 0).
+    // A trailing Seek(95%) on Episode 1 followed by Unload must NOT corrupt Episode 2 or double-count.
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 800_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Ended),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 950_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+
+    let model = runtime.model().unwrap();
+    let item = model.ctx.library.items.get("tt_s2").expect("saved series");
+    assert_eq!(item.state.video_id.as_deref(), Some("tt_s2:1:2"));
+    assert_eq!(item.state.time_offset, 1, "must stay on E2 start offset");
+    assert_eq!(item.state.times_watched, 1, "must not double-count series");
+    assert_eq!(
+        watched_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "must emit send_watched only once"
+    );
+}
+
+#[test]
+fn f7_err_probe_during_inflight_save_marks_server_offline() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    *FETCH_HANDLER.write().unwrap() = Box::new(|_request| {
+        future::err(EnvError::Fetch("stubbed".to_owned())).boxed_env()
+    });
+    let ctx = Ctx::default();
+    let url = ctx.profile.settings.streaming_server_url.clone();
+    let old_settings = StreamingServerSettings {
+        app_path: String::new(),
+        cache_root: "/cache".to_owned(),
+        server_version: "4.20.17".to_owned(),
+        cache_size: Some(2_000_000_000.0),
+        bt_max_connections: 55,
+        bt_handshake_timeout: 20000,
+        bt_request_timeout: 4000,
+        bt_download_speed_soft_limit: 0.0,
+        bt_download_speed_hard_limit: 0.0,
+        bt_min_peers_for_stable: 5,
+        proxy_streams_enabled: false,
+        remote_https: None,
+        transcode_profile: None,
+    };
+    let (mut server, _) = StreamingServer::new::<TestEnv>(&ctx.profile);
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            Ok(SettingsResponse {
+                base_url: url.clone(),
+                values: old_settings.clone(),
+                options: vec![],
+            }),
+        )),
+        &ctx,
+    );
+    // Start a non-disruptive Reload, then user saves new settings (sets probing = false, gen = 1).
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)),
+        &ctx,
+    );
+    let mut updated = old_settings.clone();
+    updated.bt_max_connections = 88;
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(
+            ActionStreamingServer::UpdateSettings(updated),
+        )),
+        &ctx,
+    );
+    // Server dies -> Reload probe returns Err even though probing == false.
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            Err(EnvError::Fetch("connection refused".to_owned())),
+        )),
+        &ctx,
+    );
+    assert!(
+        server.settings.is_err(),
+        "Err probe must surface offline server even while save is in flight"
+    );
+    assert!(server.base_url.is_none());
+
+    // Subsequent failed UpdateSettingsResult for gen 1 must not resurrect Ready(old_settings).
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerUpdateSettingsResult(
+            url,
+            1,
+            Err(EnvError::Fetch("connection refused".to_owned())),
+        )),
+        &ctx,
+    );
+    assert!(
+        server.settings.is_err(),
+        "Failed UpdateSettingsResult after Err probe must not resurrect Ready settings"
+    );
+    assert!(server.base_url.is_none());
+}
