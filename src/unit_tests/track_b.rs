@@ -1,0 +1,659 @@
+use std::any::Any;
+use std::collections::HashMap;
+
+use chrono::{TimeZone, Utc};
+use futures::future;
+use stremio_derive::Model;
+use url::Url;
+
+use crate::{
+    constants::{META_RESOURCE_NAME, STREAM_RESOURCE_NAME},
+    models::{
+        catalogs_with_extra::{CatalogsWithExtra, Selected as CatalogsSelected},
+        common::Loadable,
+        ctx::{update_profile, Ctx, CtxStatus},
+        player::{Player, Selected as PlayerSelected},
+        streaming_server::{PlaybackDevice, StreamingServer},
+    },
+    runtime::{
+        msg::{
+            Action, ActionCatalogsWithExtra, ActionLoad, ActionPlayer, ActionStreamingServer,
+            Internal, Msg,
+        },
+        EnvError, EnvFutureExt, Runtime, RuntimeAction, TryEnvFuture,
+    },
+    types::{
+        addon::{
+            Descriptor, ExtraValue, Manifest, ManifestCatalog, ManifestExtra, ManifestResource,
+            ResourcePath, ResourceRequest, ResourceResponse,
+        },
+        api::APIRequest,
+        library::{LibraryBucket, LibraryItem},
+        profile::{Auth, AuthKey, GDPRConsent, Profile, User},
+        resource::{
+            MetaItem, MetaItemPreview, SeriesInfo, Stream, StreamBehaviorHints, StreamProxyHeaders,
+            StreamSource, Video,
+        },
+        streaming_server::{
+            DeviceInfo, NetworkInfo, Settings as StreamingServerSettings, SettingsResponse,
+        },
+        streams::{ConvertedStreamSource, StreamsBucket},
+    },
+    unit_tests::{default_fetch_handler, Request, TestEnv, FETCH_HANDLER},
+};
+
+fn test_user(id: &str) -> User {
+    User {
+        id: id.into(),
+        email: format!("{id}@test.local"),
+        last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        date_registered: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        gdpr_consent: GDPRConsent {
+            tos: true,
+            privacy: true,
+            marketing: false,
+            from: Some("tests".to_owned()),
+        },
+        ..Default::default()
+    }
+}
+
+fn test_addon(url: &str, id: &str) -> Descriptor {
+    Descriptor {
+        transport_url: Url::parse(url).unwrap(),
+        manifest: Manifest {
+            id: id.to_owned(),
+            version: semver::Version::new(1, 0, 0),
+            name: id.to_owned(),
+            contact_email: None,
+            description: None,
+            logo: None,
+            background: None,
+            types: vec!["movie".to_owned(), "series".to_owned()],
+            resources: vec![
+                ManifestResource::Short(META_RESOURCE_NAME.to_owned()),
+                ManifestResource::Short(STREAM_RESOURCE_NAME.to_owned()),
+                ManifestResource::Short("catalog".to_owned()),
+            ],
+            id_prefixes: None,
+            catalogs: vec![
+                ManifestCatalog {
+                    id: "cat0".to_owned(),
+                    r#type: "movie".to_owned(),
+                    name: Some("Cat 0".to_owned()),
+                    extra: ManifestExtra::Full { props: vec![] },
+                },
+                ManifestCatalog {
+                    id: "cat1".to_owned(),
+                    r#type: "movie".to_owned(),
+                    name: Some("Cat 1".to_owned()),
+                    extra: ManifestExtra::Full { props: vec![] },
+                },
+            ],
+            addon_catalogs: vec![],
+            behavior_hints: Default::default(),
+        },
+        flags: Default::default(),
+    }
+}
+
+#[test]
+fn f2_unmark_resets_flagged_watched_for_rewatch() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let mut item = LibraryItem {
+        id: "tt_movie".to_owned(),
+        name: "Movie".to_owned(),
+        r#type: "movie".to_owned(),
+        poster: None,
+        poster_shape: Default::default(),
+        removed: false,
+        temp: false,
+        ctime: None,
+        mtime: Default::default(),
+        state: Default::default(),
+        behavior_hints: Default::default(),
+    };
+    item.state.times_watched = 1;
+    item.state.flagged_watched = 1;
+
+    item.mark_as_watched::<TestEnv>(false);
+    assert_eq!(item.state.times_watched, 0);
+    assert_eq!(item.state.flagged_watched, 0);
+}
+
+#[test]
+fn f2_ended_and_credits_completion_align_without_double_count() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+
+    #[derive(Model, Default, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        player: Player,
+    }
+
+    fn fetch_handler(request: Request) -> TryEnvFuture<Box<dyn Any + Send>> {
+        match request {
+            Request { url, .. } if url.ends_with("/meta/movie/tt_m1.json") => future::ok(Box::new(
+                ResourceResponse::Meta {
+                    meta: MetaItem {
+                        preview: MetaItemPreview {
+                            id: "tt_m1".to_owned(),
+                            r#type: "movie".to_owned(),
+                            name: "Movie 1".to_owned(),
+                            ..Default::default()
+                        },
+                        videos: vec![],
+                    },
+                },
+            )
+                as Box<dyn Any + Send>)
+            .boxed_env(),
+            Request { url, .. } if url.ends_with("/meta/series/tt_s1.json") => {
+                future::ok(Box::new(ResourceResponse::Meta {
+                    meta: MetaItem {
+                        preview: MetaItemPreview {
+                            id: "tt_s1".to_owned(),
+                            r#type: "series".to_owned(),
+                            name: "Series 1".to_owned(),
+                            ..Default::default()
+                        },
+                        videos: vec![
+                            Video {
+                                id: "tt_s1:1:1".to_owned(),
+                                title: "E1".to_owned(),
+                                released: None,
+                                overview: None,
+                                thumbnail: None,
+                                streams: vec![],
+                                series_info: Some(SeriesInfo {
+                                    season: 1,
+                                    episode: 1,
+                                }),
+                                epg_info: None,
+                                trailer_streams: vec![],
+                            },
+                            Video {
+                                id: "tt_s1:1:2".to_owned(),
+                                title: "E2".to_owned(),
+                                released: None,
+                                overview: None,
+                                thumbnail: None,
+                                streams: vec![],
+                                series_info: Some(SeriesInfo {
+                                    season: 1,
+                                    episode: 2,
+                                }),
+                                epg_info: None,
+                                trailer_streams: vec![],
+                            },
+                        ],
+                    },
+                }) as Box<dyn Any + Send>)
+                .boxed_env()
+            }
+            _ => default_fetch_handler(request),
+        }
+    }
+
+    *FETCH_HANDLER.write().unwrap() = Box::new(fetch_handler);
+    let addon = test_addon("https://addon.test/manifest.json", "addon");
+    let mut ctx = Ctx::default();
+    ctx.profile.addons = vec![addon];
+    ctx.library = LibraryBucket::default();
+
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(
+        TestModel {
+            ctx,
+            player: Player::default(),
+        },
+        vec![],
+        1000,
+    );
+
+    // 1. Movie seeked to 95% (low time_watched, never hit 70%) -> Ended marks watched once + resets offset.
+    // Subsequent Unload is idempotent and does not double-count.
+    let movie_load = Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+        stream: Stream {
+            source: StreamSource::Url {
+                url: Url::parse("https://cdn.test/movie.mp4").unwrap(),
+            },
+            name: None,
+            description: None,
+            thumbnail: None,
+            subtitles: vec![],
+            behavior_hints: Default::default(),
+        },
+        stream_request: Some(ResourceRequest {
+            base: Url::parse("https://addon.test/manifest.json").unwrap(),
+            path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "movie", "tt_m1"),
+        }),
+        meta_request: Some(ResourceRequest {
+            base: Url::parse("https://addon.test/manifest.json").unwrap(),
+            path: ResourcePath::without_extra(META_RESOURCE_NAME, "movie", "tt_m1"),
+        }),
+        subtitles_path: None,
+    })));
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: movie_load,
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 950_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Ended),
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        let item = model.ctx.library.items.get("tt_m1").expect("flushed on Ended");
+        assert_eq!(item.state.times_watched, 1);
+        assert_eq!(item.state.flagged_watched, 1);
+        assert_eq!(item.state.time_offset, 0);
+    }
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        let item = model.ctx.library.items.get("tt_m1").unwrap();
+        assert_eq!(item.state.times_watched, 1, "Unload after Ended must not double-count");
+    }
+
+    // 2. Series E1 seeked past 90% and Unloaded without hitting 70% -> marks E1 bit & advances to E2 at 1ms.
+    let series_load = Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+        stream: Stream {
+            source: StreamSource::Url {
+                url: Url::parse("https://cdn.test/s1e1.mp4").unwrap(),
+            },
+            name: None,
+            description: None,
+            thumbnail: None,
+            subtitles: vec![],
+            behavior_hints: Default::default(),
+        },
+        stream_request: Some(ResourceRequest {
+            base: Url::parse("https://addon.test/manifest.json").unwrap(),
+            path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "series", "tt_s1:1:1"),
+        }),
+        meta_request: Some(ResourceRequest {
+            base: Url::parse("https://addon.test/manifest.json").unwrap(),
+            path: ResourcePath::without_extra(META_RESOURCE_NAME, "series", "tt_s1"),
+        }),
+        subtitles_path: None,
+    })));
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: series_load,
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 950_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        let item = model.ctx.library.items.get("tt_s1").unwrap();
+        assert_eq!(item.state.video_id.as_deref(), Some("tt_s1:1:2"));
+        assert_eq!(item.state.time_offset, 1);
+        assert_eq!(item.state.times_watched, 1);
+        assert!(item.state.watched.is_some());
+    }
+}
+
+#[test]
+fn f3_profile_switch_isolation_and_addons_loading() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let adult_addon = test_addon("https://adult.test/manifest.json", "adult");
+    let mut profile = Profile {
+        auth: Some(Auth {
+            key: AuthKey("k1".to_owned()),
+            user: test_user("adult_uid"),
+        }),
+        addons: vec![adult_addon.clone()],
+        ..Profile::default()
+    };
+    let mut streams = StreamsBucket::default();
+
+    // 1. Same-uid PIN unlock keeps addons intact and sets addons_loading = true.
+    let effects = update_profile::<TestEnv>(
+        &mut profile,
+        &mut streams,
+        &CtxStatus::Ready,
+        &Msg::Internal(Internal::ProfileSwitched {
+            auth: Auth {
+                key: AuthKey("k1_new".to_owned()),
+                user: test_user("adult_uid"),
+            },
+            master_key: None,
+        }),
+    );
+    assert!(effects.has_changed);
+    assert_eq!(profile.addons, vec![adult_addon.clone()]);
+    assert!(profile.addons_loading);
+
+    // addons_loading must never serialize into localStorage["profile"] JSON.
+    let json = serde_json::to_string(&profile).unwrap();
+    assert!(!json.contains("addonsLoading"));
+
+    // 2. Different-uid switch (Adult -> Kids) clears addons immediately (no Adult->Kids leak)
+    // and keeps addons_loading = true.
+    let effects = update_profile::<TestEnv>(
+        &mut profile,
+        &mut streams,
+        &CtxStatus::Ready,
+        &Msg::Internal(Internal::ProfileSwitched {
+            auth: Auth {
+                key: AuthKey("k_kids".to_owned()),
+                user: test_user("kids_uid"),
+            },
+            master_key: Some(AuthKey("k1_new".to_owned())),
+        }),
+    );
+    assert!(effects.has_changed);
+    assert!(profile.addons.is_empty(), "Adult addons must never leak to Kids");
+    assert!(profile.addons_loading);
+
+    // 3. AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
+    let effects = update_profile::<TestEnv>(
+        &mut profile,
+        &mut streams,
+        &CtxStatus::Ready,
+        &Msg::Internal(Internal::AddonsAPIResult(
+            APIRequest::AddonCollectionGet {
+                auth_key: AuthKey("k_kids".to_owned()),
+                update: true,
+            },
+            Err(crate::models::ctx::CtxError::Env(EnvError::Fetch(
+                "offline".to_owned(),
+            ))),
+        )),
+    );
+    assert!(!profile.addons_loading);
+    assert!(profile.addons_locked);
+    assert!(effects.has_changed, "Clearing addons_loading on Err must emit NewState");
+
+    // 4. Logout clears addons_loading.
+    profile.addons_loading = true;
+    let _ = update_profile::<TestEnv>(
+        &mut profile,
+        &mut streams,
+        &CtxStatus::Ready,
+        &Msg::Internal(Internal::Logout(false)),
+    );
+    assert!(!profile.addons_loading);
+}
+
+#[test]
+fn f4_direct_http_proxy_skips_when_server_absent_while_torrent_keeps_server_url() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+
+    #[derive(Model, Default, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        player: Player,
+    }
+
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(TestModel::default(), vec![], 1000);
+
+    // Direct http(s):// stream with proxyHeaders when streaming server is NOT ready -> raw URL preserved.
+    let mut req_headers = HashMap::new();
+    req_headers.insert("Referer".to_owned(), "https://ref.test".to_owned());
+    let direct_stream = Stream {
+        source: StreamSource::Url {
+            url: Url::parse("https://cdn.test/video.mp4").unwrap(),
+        },
+        name: None,
+        description: None,
+        thumbnail: None,
+        subtitles: vec![],
+        behavior_hints: StreamBehaviorHints {
+            proxy_headers: Some(StreamProxyHeaders {
+                request: req_headers,
+                response: HashMap::new(),
+            }),
+            ..Default::default()
+        },
+    };
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: direct_stream,
+                stream_request: None,
+                meta_request: None,
+                subtitles_path: None,
+            }))),
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        let Loadable::Ready((_, converted)) = model.player.stream.as_ref().unwrap() else {
+            panic!("expected ready stream");
+        };
+        assert_eq!(
+            converted.source,
+            ConvertedStreamSource::Url {
+                url: Url::parse("https://cdn.test/video.mp4").unwrap()
+            }
+        );
+        assert!(converted.behavior_hints.proxy_headers.is_some());
+    }
+
+    // Torrent stream when streaming server is NOT ready (iOS LAN case) -> MUST still convert with server URL!
+    let torrent_stream = Stream {
+        source: StreamSource::Torrent {
+            info_hash: [0xab; 20],
+            file_idx: Some(0),
+            announce: vec![],
+            file_must_include: vec![],
+        },
+        name: None,
+        description: None,
+        thumbnail: None,
+        subtitles: vec![],
+        behavior_hints: Default::default(),
+    };
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: torrent_stream,
+                stream_request: None,
+                meta_request: None,
+                subtitles_path: None,
+            }))),
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        assert!(
+            matches!(model.player.stream, Some(Loadable::Ready(_))),
+            "Torrent must still convert with configured server URL when base_url is None (iOS safety)"
+        );
+    }
+}
+
+#[test]
+fn f5_load_range_is_half_open() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+
+    #[derive(Model, Default, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        board: CatalogsWithExtra,
+    }
+
+    fn fetch_handler(_request: Request) -> TryEnvFuture<Box<dyn Any + Send>> {
+        future::ok(Box::new(ResourceResponse::Metas { metas: vec![] }) as Box<dyn Any + Send>)
+            .boxed_env()
+    }
+
+    *FETCH_HANDLER.write().unwrap() = Box::new(fetch_handler);
+    let mut ctx = Ctx::default();
+    ctx.profile.settings.board_spotlight.enabled = false;
+    ctx.profile.addons = vec![test_addon("https://addon.test/manifest.json", "addon")];
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(
+        TestModel {
+            ctx,
+            board: CatalogsWithExtra::default(),
+        },
+        vec![],
+        1000,
+    );
+
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::CatalogsWithExtra(CatalogsSelected {
+                r#type: Some("movie".to_owned()),
+                extra: vec![ExtraValue {
+                    name: "genre".to_owned(),
+                    value: "Action".to_owned(),
+                }],
+            })),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::CatalogsWithExtra(ActionCatalogsWithExtra::LoadRange(0..1)),
+        });
+    });
+    let model = runtime.model().unwrap();
+    assert_eq!(model.board.catalogs.len(), 2);
+    assert!(
+        model.board.catalogs[0][0].content.is_some(),
+        "index 0 inside 0..1 must load"
+    );
+    assert!(
+        model.board.catalogs[1][0].content.is_none(),
+        "index 1 at exclusive end of 0..1 must NOT load"
+    );
+}
+
+#[test]
+fn f7_failed_update_settings_preserves_server_state_and_ready_reload_is_non_disruptive() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+
+    #[derive(Model, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        streaming_server: StreamingServer,
+    }
+
+    let settings = StreamingServerSettings {
+        app_path: String::new(),
+        cache_root: "/cache".to_owned(),
+        server_version: "4.20.17".to_owned(),
+        cache_size: Some(2_000_000_000.0),
+        bt_max_connections: 55,
+        bt_handshake_timeout: 20000,
+        bt_request_timeout: 4000,
+        bt_download_speed_soft_limit: 0.0,
+        bt_download_speed_hard_limit: 0.0,
+        bt_min_peers_for_stable: 5,
+        proxy_streams_enabled: false,
+        remote_https: None,
+        transcode_profile: None,
+    };
+    let settings_for_handler = settings.clone();
+    *FETCH_HANDLER.write().unwrap() = Box::new(move |request: Request| match request {
+        Request { url, method, .. }
+            if method == "GET" && url == "http://127.0.0.1:11470/settings" =>
+        {
+            future::ok(Box::new(SettingsResponse {
+                base_url: Url::parse("http://127.0.0.1:11470").unwrap(),
+                values: settings_for_handler.clone(),
+                options: vec![],
+            }) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, method, .. }
+            if method == "POST" && url == "http://127.0.0.1:11470/settings" =>
+        {
+            future::err(EnvError::Fetch("write failed".to_owned())).boxed_env()
+        }
+        Request { url, .. } if url == "http://127.0.0.1:11470/casting" => {
+            future::ok(Box::<Vec<PlaybackDevice>>::default() as Box<dyn Any + Send>).boxed_env()
+        }
+        Request { url, .. } if url == "http://127.0.0.1:11470/network-info" => {
+            future::ok(Box::new(NetworkInfo {
+                available_interfaces: vec![],
+            }) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } if url == "http://127.0.0.1:11470/device-info" => {
+            future::ok(Box::new(DeviceInfo {
+                available_hardware_accelerations: vec![],
+            }) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        _ => default_fetch_handler(request),
+    });
+
+    let ctx = Ctx::default();
+    let (streaming_server, effects) = StreamingServer::new::<TestEnv>(&ctx.profile);
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(
+        TestModel {
+            ctx,
+            streaming_server,
+        },
+        effects.into_iter().collect(),
+        1000,
+    );
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::StreamingServer(ActionStreamingServer::Reload),
+        });
+    });
+    assert!(runtime.model().unwrap().streaming_server.base_url.is_some());
+
+    // Failed UpdateSettings must restore previous settings and keep base_url & playback_devices intact.
+    let mut next_settings = settings.clone();
+    next_settings.bt_max_connections = 99;
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::StreamingServer(ActionStreamingServer::UpdateSettings(next_settings)),
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        assert!(
+            model.streaming_server.base_url.is_some(),
+            "Failed UpdateSettings must not wipe base_url"
+        );
+        assert!(
+            model.streaming_server.playback_devices.is_ready(),
+            "Failed UpdateSettings must not wipe playback_devices"
+        );
+        assert_eq!(
+            model.streaming_server.settings.ready().unwrap().bt_max_connections,
+            55,
+            "Failed UpdateSettings must restore previous confirmed settings"
+        );
+    }
+}

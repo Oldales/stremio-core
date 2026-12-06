@@ -114,6 +114,7 @@ impl LibraryItem {
             self.state.time_offset = 0;
         } else {
             self.state.times_watched = 0;
+            self.state.flagged_watched = 0;
         }
     }
 

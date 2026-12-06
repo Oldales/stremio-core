@@ -34,6 +34,37 @@ use crate::{event::UIEvent, model::WebModel};
 const UNKNOWN_ERROR: &str = "Unknown Error";
 const INSTALLATION_ID_STORAGE_KEY: &str = "installation_id";
 const MAX_FETCH_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const FETCH_TIMEOUT_MS: i32 = 20_000;
+
+struct FetchTimeoutGuard {
+    handle: i32,
+    _closure: Closure<dyn FnMut()>,
+}
+
+impl FetchTimeoutGuard {
+    fn new(controller: &web_sys::AbortController, timeout_ms: i32) -> Option<Self> {
+        let controller = controller.clone();
+        let closure = Closure::wrap(Box::new(move || {
+            controller.abort();
+        }) as Box<dyn FnMut()>);
+        let handle = global()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                closure.as_ref().unchecked_ref(),
+                timeout_ms,
+            )
+            .ok()?;
+        Some(Self {
+            handle,
+            _closure: closure,
+        })
+    }
+}
+
+impl Drop for FetchTimeoutGuard {
+    fn drop(&mut self) {
+        global().clear_timeout_with_handle(self.handle);
+    }
+}
 
 #[wasm_bindgen]
 extern "C" {
@@ -312,6 +343,10 @@ impl Env for WebEnv {
         };
         let mut request_options = web_sys::RequestInit::new();
         request_options.method(method).body(body.as_ref());
+        let timeout_guard = web_sys::AbortController::new().ok().and_then(|controller| {
+            request_options.signal(Some(&controller.signal()));
+            FetchTimeoutGuard::new(&controller, FETCH_TIMEOUT_MS)
+        });
         if !parts.headers.is_empty() {
             let mut headers = HashMap::new();
             for (key, value) in parts.headers.iter() {
@@ -329,6 +364,7 @@ impl Env for WebEnv {
 
         let promise = global().fetch_with_request(&request);
         async move {
+            let _timeout_guard = timeout_guard;
             let js_fut = JsFuture::from(promise);
             let resp = js_fut.await.map_err(|error| {
                 tracing::error!(
@@ -408,6 +444,10 @@ impl Env for WebEnv {
         let url = parts.uri.to_string();
         let mut request_options = web_sys::RequestInit::new();
         request_options.method(parts.method.as_str());
+        let timeout_guard = web_sys::AbortController::new().ok().and_then(|controller| {
+            request_options.signal(Some(&controller.signal()));
+            FetchTimeoutGuard::new(&controller, FETCH_TIMEOUT_MS)
+        });
 
         let request = match web_sys::Request::new_with_str_and_init(&url, &request_options) {
             Ok(request) => request,
@@ -416,6 +456,7 @@ impl Env for WebEnv {
 
         let promise = global().fetch_with_request(&request);
         async move {
+            let _timeout_guard = timeout_guard;
             let resp = JsFuture::from(promise)
                 .await
                 .map_err(js_fetch_error)?
@@ -645,7 +686,7 @@ where
     // deserialize into the final OUT struct
 
     serde_path_to_error::deserialize::<_, OUT>(&mut deserializer)
-        .map_err(|error| EnvError::Fetch(error.to_string()))
+        .map_err(|error| EnvError::Serde(error.to_string()))
 }
 
 /// > One other difference is that the tests must be in the root of the crate,
@@ -685,7 +726,7 @@ pub mod tests {
 
             assert_eq!(
                 result.expect_err("Should be an error"),
-                EnvError::Fetch("unknown variant `unknown_variant`, expected `error` or `result` at line 1 column 18".to_string()),
+                EnvError::Serde("unknown variant `unknown_variant`, expected `error` or `result` at line 1 column 18".to_string()),
                 "Message does not include the text 'unknown variant `unknown_variant`, expected `error` or `result` at line 1 column 18'"
             );
         }
@@ -700,7 +741,7 @@ pub mod tests {
 
             assert_eq!(
                 result.expect_err("Should be an error"),
-                EnvError::Fetch("invalid type: map, expected a sequence".to_string()),
+                EnvError::Serde("invalid type: map, expected a sequence".to_string()),
                 "Message does not include the text 'Cannot deserialize as ResourceResponse'"
             );
         }

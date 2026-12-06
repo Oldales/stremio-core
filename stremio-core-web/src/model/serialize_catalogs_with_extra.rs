@@ -11,7 +11,7 @@ pub use stremio_core::{
     deep_links::{DiscoverDeepLinks, MetaItemDeepLinks, StreamDeepLinks},
     models::{
         catalogs_with_extra::Selected,
-        common::{spotlight_items, spotlight_page_answered, CatalogPage, Loadable},
+        common::{spotlight_items, spotlight_page_answered, CatalogPage, Loadable, ResourceError},
         ctx::Ctx,
         streaming_server::StreamingServer,
     },
@@ -59,7 +59,7 @@ pub struct ResourceLoadable<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub addon: DescriptorPreview<'a>,
-    pub content: Option<Loadable<Vec<MetaItemPreview<'a>>, String>>,
+    pub content: Option<Loadable<Vec<MetaItemPreview<'a>>, &'a ResourceError>>,
     pub deep_links: DiscoverDeepLinks,
 }
 
@@ -179,7 +179,7 @@ fn serialize_page<'a>(
                     ))
                 }
                 Some(Loadable::Loading) => Some(Loadable::Loading),
-                Some(Loadable::Err(error)) => Some(Loadable::Err(error.to_string())),
+                Some(Loadable::Err(error)) => Some(Loadable::Err(error)),
                 None => None,
             },
             deep_links: DiscoverDeepLinks::from(&catalog.request).into_web_deep_links(),

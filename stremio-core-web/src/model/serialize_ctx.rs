@@ -116,6 +116,7 @@ mod model {
     pub struct Profile<'a> {
         #[serde(flatten)]
         profile: &'a stremio_core::types::profile::Profile,
+        addons_loading: bool,
         has_premium: bool,
         features: Features,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,6 +151,7 @@ mod model {
             Self {
                 profile: Profile {
                     profile: &ctx.profile,
+                    addons_loading: ctx.profile.addons_loading,
                     has_premium: ctx.profile.has_premium::<WebEnv>(),
                     features: Features {
                         profiles: ctx

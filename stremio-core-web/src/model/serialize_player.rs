@@ -104,6 +104,8 @@ mod model {
     #[serde(rename_all = "camelCase")]
     pub struct LibraryItemState<'a> {
         pub time_offset: &'a u64,
+        pub duration: &'a u64,
+        pub flagged_watched: &'a u32,
         #[serde(rename = "video_id")]
         pub video_id: &'a Option<String>,
     }
@@ -172,10 +174,26 @@ pub fn serialize_player<E: stremio_core::runtime::Env + 'static>(
         }),
         stream: player.stream.as_ref().map(|stream| {
             stream.as_ref().map(|(_urls, stream)| {
-                let mut url_stream = stream.clone();
-                // make sure we clear any proxy_headers as they have already been applied by core
-                // stremio-video can apply them a second time if they exist.
-                url_stream.behavior_hints.proxy_headers = None;
+                let is_direct_http_proxy = player.selected.as_ref().is_some_and(|selected| {
+                    matches!(
+                        &selected.stream.source,
+                        stremio_core::types::resource::StreamSource::Url { url }
+                            if url.scheme() == "http" || url.scheme() == "https"
+                    ) && selected.stream.behavior_hints.proxy_headers.is_some()
+                });
+                let url_stream = if is_direct_http_proxy && streaming_server.base_url.is_none() {
+                    player
+                        .selected
+                        .as_ref()
+                        .and_then(|selected| selected.stream.convert(None).ok())
+                        .unwrap_or_else(|| stream.clone())
+                } else {
+                    let mut converted = stream.clone();
+                    // make sure we clear any proxy_headers as they have already been applied by core
+                    // stremio-video can apply them a second time if they exist.
+                    converted.behavior_hints.proxy_headers = None;
+                    converted
+                };
 
                 model::Stream {
                     stream: Cow::Owned(url_stream),
@@ -341,6 +359,8 @@ pub fn serialize_player<E: stremio_core::runtime::Env + 'static>(
                 id: &library_item.id,
                 state: model::LibraryItemState {
                     time_offset: &library_item.state.time_offset,
+                    duration: &library_item.state.duration,
+                    flagged_watched: &library_item.state.flagged_watched,
                     video_id: &library_item.state.video_id,
                 },
             }),

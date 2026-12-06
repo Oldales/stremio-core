@@ -150,6 +150,9 @@ pub struct Player {
     /// Default: `false` (Do not collect)
     #[serde(default, skip_serializing)]
     pub collect_seek_logs: bool,
+    /// Tracks whether the configured streaming server responded to `/settings`.
+    #[serde(skip)]
+    pub streaming_server_ready: bool,
 }
 
 impl<E: Env + 'static> UpdateWithCtx<E> for Player {
@@ -190,7 +193,12 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                 } else {
                     Effects::none().unchanged()
                 };
-                let item_state_update_effects = if self
+                let prev_video_id = self
+                    .selected
+                    .as_ref()
+                    .and_then(|selected| selected.stream_request.as_ref())
+                    .map(|stream_request| stream_request.path.id.as_str());
+                let item_state_update_effects = if (self
                     .selected
                     .as_ref()
                     .and_then(|selected| selected.meta_request.as_ref())
@@ -199,7 +207,10 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                         .meta_request
                         .as_ref()
                         .map(|meta_request| &meta_request.path.id)
-                    || reconcile_season
+                    || reconcile_season)
+                    && !(self.ended
+                        && !self.marked_video_as_watched
+                        && self.marked_season_as_watched.is_none())
                 {
                     let effects = item_state_update::<E>(
                         &mut self.library_item,
@@ -207,6 +218,9 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                         self.marked_video_as_watched,
                         self.marked_season_as_watched,
                         &self.meta_item,
+                        &self.watched,
+                        prev_video_id,
+                        false,
                     );
                     match &self.library_item {
                         Some(library_item) if reconcile_season => effects.join(Effects::msg(
@@ -254,6 +268,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     &mut self.stream,
                     self.selected.as_ref(),
                     &ctx.profile.settings.streaming_server_url,
+                    self.streaming_server_ready,
                 );
 
                 let subtitles_effects = subtitles_update::<E>(
@@ -424,13 +439,28 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     &ctx.profile,
                 );
 
-                let item_state_update_effects = item_state_update::<E>(
-                    &mut self.library_item,
-                    self.next_video.as_ref(),
-                    self.marked_video_as_watched,
-                    self.marked_season_as_watched,
-                    &self.meta_item,
-                );
+                let selected_video_id = self
+                    .selected
+                    .as_ref()
+                    .and_then(|selected| selected.stream_request.as_ref())
+                    .map(|stream_request| stream_request.path.id.as_str());
+                let item_state_update_effects = if self.ended
+                    && !self.marked_video_as_watched
+                    && self.marked_season_as_watched.is_none()
+                {
+                    Effects::none().unchanged()
+                } else {
+                    item_state_update::<E>(
+                        &mut self.library_item,
+                        self.next_video.as_ref(),
+                        self.marked_video_as_watched,
+                        self.marked_season_as_watched,
+                        &self.meta_item,
+                        &self.watched,
+                        selected_video_id,
+                        false,
+                    )
+                };
                 let push_to_library_effects = match &self.library_item {
                     Some(library_item) => Effects::msg(Msg::Internal(Internal::UpdateLibraryItem(
                         library_item.to_owned(),
@@ -900,6 +930,35 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     self.analytics_context.as_ref(),
                     (self.playback_started && !self.ended).then_some(PlayerEventAction::Stop),
                 );
+                let (item_state_effects, flush_effects) = if !self.ended {
+                    let selected_video_id = self
+                        .selected
+                        .as_ref()
+                        .and_then(|selected| selected.stream_request.as_ref())
+                        .map(|stream_request| stream_request.path.id.as_str());
+                    let item_effects = item_state_update::<E>(
+                        &mut self.library_item,
+                        self.next_video.as_ref(),
+                        self.marked_video_as_watched,
+                        self.marked_season_as_watched,
+                        &self.meta_item,
+                        &self.watched,
+                        selected_video_id,
+                        true,
+                    );
+                    self.marked_video_as_watched = false;
+                    self.marked_season_as_watched = None;
+                    let flush = match &self.library_item {
+                        Some(library_item) => Effects::msg(Msg::Internal(
+                            Internal::UpdateLibraryItem(library_item.to_owned()),
+                        ))
+                        .unchanged(),
+                        _ => Effects::none().unchanged(),
+                    };
+                    (item_effects, flush)
+                } else {
+                    (Effects::none().unchanged(), Effects::none().unchanged())
+                };
                 self.ended = true;
                 Effects::msg(Msg::Event(Event::PlayerEnded {
                     context: self.analytics_context.as_ref().cloned().unwrap_or_default(),
@@ -908,6 +967,8 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                 }))
                 .unchanged()
                 .join(stop_event_effects)
+                .join(item_state_effects)
+                .join(flush_effects)
             }
             Msg::Action(Action::Player(ActionPlayer::MarkVideoAsWatched(video, is_watched))) => {
                 match (&self.library_item, &self.watched) {
@@ -1209,6 +1270,22 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
 
                 eq_update(&mut self.video_info, Some(video_info_next))
             }
+            Msg::Internal(Internal::StreamingServerSettingsResult(url, result))
+                if *url == ctx.profile.settings.streaming_server_url =>
+            {
+                let next_ready = result.is_ok();
+                if self.streaming_server_ready != next_ready {
+                    self.streaming_server_ready = next_ready;
+                    stream_update(
+                        &mut self.stream,
+                        self.selected.as_ref(),
+                        &ctx.profile.settings.streaming_server_url,
+                        self.streaming_server_ready,
+                    )
+                } else {
+                    Effects::none().unchanged()
+                }
+            }
             Msg::Internal(Internal::ProfileChanged) => {
                 if let Some(analytics_context) = &mut self.analytics_context {
                     analytics_context.has_trakt = ctx.profile.has_trakt::<E>();
@@ -1348,12 +1425,16 @@ fn push_to_library<E: Env + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn item_state_update<E: Env>(
     library_item: &mut Option<LibraryItem>,
     next_video: Option<&Video>,
     marked_video_as_watched: bool,
     marked_season_as_watched: Option<u32>,
     meta_item: &Option<ResourceLoadable<MetaItem>>,
+    watched: &Option<WatchedBitField>,
+    selected_video_id: Option<&str>,
+    ended: bool,
 ) -> Effects {
     let meta_item = meta_item
         .as_ref()
@@ -1375,9 +1456,26 @@ fn item_state_update<E: Env>(
         }
         (Some(library_item), _, _)
             if marked_video_as_watched
-                || library_item.state.time_offset as f64
-                    > library_item.state.duration as f64 * CREDITS_THRESHOLD_COEF =>
+                || ended
+                || (library_item.state.duration > 0
+                    && library_item.state.time_offset as f64
+                        > library_item.state.duration as f64 * CREDITS_THRESHOLD_COEF) =>
         {
+            // F-2: Align 0.7 real-playtime vs 0.9 close/ended completion so resetting or
+            // advancing never drops the watched state, while flagged_watched prevents double counts.
+            if !marked_video_as_watched
+                && library_item.state.flagged_watched == 0
+                && library_item.state.duration > 0
+            {
+                library_item.state.flagged_watched = 1;
+                library_item.state.times_watched =
+                    library_item.state.times_watched.saturating_add(1);
+                if let (Some(watched_bit_field), Some(video_id)) = (watched, selected_video_id) {
+                    let mut watched_bit_field = watched_bit_field.to_owned();
+                    watched_bit_field.set_video(video_id, true);
+                    library_item.state.watched = Some(watched_bit_field.into());
+                }
+            }
             library_item.state.time_offset = 0;
             if let Some(next_video) = next_video {
                 library_item.advance_to_video(&next_video.id);
@@ -1625,17 +1723,34 @@ fn library_item_state_update(
     }
 }
 
+fn is_direct_http_with_proxy_headers(stream: &Stream) -> bool {
+    matches!(
+        &stream.source,
+        StreamSource::Url { url } if url.scheme() == "http" || url.scheme() == "https"
+    ) && stream.behavior_hints.proxy_headers.is_some()
+}
+
 fn stream_update(
     stream: &mut Option<Loadable<(StreamUrls, Stream<ConvertedStreamSource>), EnvError>>,
     selected: Option<&Selected>,
     streaming_server_url: &Url,
+    streaming_server_ready: bool,
 ) -> Effects {
     match selected {
         Some(selected) => {
-            let next_stream = match selected.stream.convert(Some(&streaming_server_url)) {
+            // F-4: Skip /proxy/d=... ONLY for direct http(s):// proxyHeaders streams when no
+            // streaming server is reachable; torrents/archives/FTP/NZB/YouTube keep the server URL
+            // so iOS LAN servers (where WKWebView blocks http:// probes) remain intact.
+            let convert_url =
+                if !streaming_server_ready && is_direct_http_with_proxy_headers(&selected.stream) {
+                    None
+                } else {
+                    Some(streaming_server_url)
+                };
+            let next_stream = match selected.stream.convert(convert_url) {
                 Ok(converted_stream) => {
                     let stream_urls =
-                        StreamUrls::new(converted_stream.clone(), Some(&streaming_server_url));
+                        StreamUrls::new(converted_stream.clone(), Some(streaming_server_url));
 
                     Loadable::Ready((stream_urls, converted_stream))
                 }

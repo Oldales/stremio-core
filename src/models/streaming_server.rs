@@ -54,6 +54,10 @@ pub struct StreamingServer {
     pub ipc_key: Option<String>,
     #[serde(skip)]
     settings_update_generation: u64,
+    #[serde(skip)]
+    prev_settings: Option<Settings>,
+    #[serde(skip)]
+    probing: bool,
     pub cache_root_update: Option<Loadable<String, EnvError>>,
     #[serde(skip)]
     pub cache_root_update_generation: u64,
@@ -93,6 +97,8 @@ impl StreamingServer {
                 settings: Loadable::Loading,
                 settings_options: vec![],
                 settings_update_generation: 0,
+                prev_settings: None,
+                probing: true,
                 cache_root_update: None,
                 cache_root_update_generation: 0,
                 base_url: None,
@@ -118,14 +124,37 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
         match msg {
             Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)) => {
                 self.settings_update_generation += 1;
+                self.prev_settings = None;
+                self.probing = true;
                 self.cache_root_update_generation += 1;
                 self.cache_root_update = None;
-                let settings_effects = eq_update(&mut self.settings, Loadable::Loading);
-                let network_info_effects = eq_update(&mut self.network_info, Loadable::Loading);
-                let device_info_effects = eq_update(&mut self.device_info, Loadable::Loading);
-                let settings_options_effects = eq_update(&mut self.settings_options, vec![]);
-                let base_url_effects = eq_update(&mut self.base_url, None);
-                let remote_url_effects = eq_update(&mut self.remote_url, None);
+                let non_disruptive = self.settings.is_ready();
+                let (
+                    settings_effects,
+                    network_info_effects,
+                    device_info_effects,
+                    settings_options_effects,
+                    base_url_effects,
+                    remote_url_effects,
+                ) = if non_disruptive {
+                    (
+                        Effects::none().unchanged(),
+                        Effects::none().unchanged(),
+                        Effects::none().unchanged(),
+                        Effects::none().unchanged(),
+                        Effects::none().unchanged(),
+                        Effects::none().unchanged(),
+                    )
+                } else {
+                    (
+                        eq_update(&mut self.settings, Loadable::Loading),
+                        eq_update(&mut self.network_info, Loadable::Loading),
+                        eq_update(&mut self.device_info, Loadable::Loading),
+                        eq_update(&mut self.settings_options, vec![]),
+                        eq_update(&mut self.base_url, None),
+                        eq_update(&mut self.remote_url, None),
+                    )
+                };
                 self.playback_devices_generation += 1;
                 let mut effects_vec = vec![
                     get_settings::<E>(&self.selected.transport_url),
@@ -168,6 +197,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
             {
                 let cache_root_changed =
                     self.settings.ready().unwrap().cache_root != settings.cache_root;
+                self.prev_settings = self.settings.ready().cloned();
                 let settings_effects =
                     eq_update(&mut self.settings, Loadable::Ready(settings.to_owned()));
                 let remote_url_effects =
@@ -451,6 +481,8 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 self.settings = Loadable::Loading;
                 self.settings_options = vec![];
                 self.settings_update_generation += 1;
+                self.prev_settings = None;
+                self.probing = true;
                 self.cache_root_update_generation += 1;
                 self.cache_root_update = None;
                 self.network_info = Loadable::Loading;
@@ -476,8 +508,10 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 Effects::many(effects_vec)
             }
             Msg::Internal(Internal::StreamingServerSettingsResult(url, result))
-                if self.selected.transport_url == *url && self.settings.is_loading() =>
+                if self.selected.transport_url == *url
+                    && (self.settings.is_loading() || self.probing) =>
             {
+                self.probing = false;
                 match result {
                     Ok(settings) => {
                         let settings_effects = eq_update(
@@ -543,27 +577,31 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 }
             }
             Msg::Internal(Internal::StreamingServerNetworkInfoResult(url, result))
-                if self.selected.transport_url == *url && self.network_info.is_loading() =>
+                if self.selected.transport_url == *url =>
             {
                 match result {
                     Ok(network_info) => eq_update(
                         &mut self.network_info,
                         Loadable::Ready(network_info.to_owned()),
                     ),
-                    Err(error) => {
+                    Err(error) if self.network_info.is_loading() => {
                         eq_update(&mut self.network_info, Loadable::Err(error.to_owned()))
                     }
+                    Err(_) => Effects::none().unchanged(),
                 }
             }
             Msg::Internal(Internal::StreamingServerDeviceInfoResult(url, result))
-                if self.selected.transport_url == *url && self.device_info.is_loading() =>
+                if self.selected.transport_url == *url =>
             {
                 match result {
                     Ok(device_info) => eq_update(
                         &mut self.device_info,
                         Loadable::Ready(device_info.to_owned()),
                     ),
-                    Err(error) => eq_update(&mut self.device_info, Loadable::Err(error.to_owned())),
+                    Err(error) if self.device_info.is_loading() => {
+                        eq_update(&mut self.device_info, Loadable::Err(error.to_owned()))
+                    }
+                    Err(_) => Effects::none().unchanged(),
                 }
             }
             Msg::Internal(Internal::StreamingServerUpdateCacheRootResult(
@@ -597,29 +635,26 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 && self.settings_update_generation == *generation =>
             {
                 match result {
-                    Ok(_) => Effects::none().unchanged(),
-                    Err(error) => {
-                        let base_url_effects = eq_update(&mut self.base_url, None);
-                        let remote_url_effects = eq_update(&mut self.remote_url, None);
-                        let settings_options_effects =
-                            eq_update(&mut self.settings_options, vec![]);
-                        let playback_devices_effects =
-                            eq_update(&mut self.playback_devices, Loadable::Err(error.to_owned()));
-                        let network_info_effects =
-                            eq_update(&mut self.network_info, Loadable::Err(error.to_owned()));
-                        let device_info_effects =
-                            eq_update(&mut self.device_info, Loadable::Err(error.to_owned()));
-                        let settings_effects =
-                            eq_update(&mut self.settings, Loadable::Err(error.to_owned()));
-                        let torrent_effects = eq_update(&mut self.torrent, None);
-                        base_url_effects
-                            .join(remote_url_effects)
-                            .join(settings_options_effects)
-                            .join(playback_devices_effects)
-                            .join(network_info_effects)
-                            .join(device_info_effects)
-                            .join(settings_effects)
-                            .join(torrent_effects)
+                    Ok(_) => {
+                        self.prev_settings = None;
+                        Effects::none().unchanged()
+                    }
+                    Err(_error) => {
+                        // F-7: Keep last base_url/devices/torrent intact when UpdateSettings fails
+                        // and restore the previous confirmed settings.
+                        if let Some(prev) = self.prev_settings.take() {
+                            let settings_effects =
+                                eq_update(&mut self.settings, Loadable::Ready(prev.to_owned()));
+                            let remote_url_effects = update_remote_url::<E>(
+                                &mut self.remote_url,
+                                &self.selected,
+                                &prev,
+                                ctx,
+                            );
+                            settings_effects.join(remote_url_effects)
+                        } else {
+                            Effects::none().unchanged()
+                        }
                     }
                 }
             }

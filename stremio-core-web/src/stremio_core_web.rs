@@ -112,19 +112,32 @@ pub async fn initialize_runtime(emit_to_ui: js_sys::Function) -> Result<(), JsVa
     let env_init_result = WebEnv::init().await;
     match env_init_result {
         Ok(_) => {
+            fn get_storage_or_recover<T>(key: &'static str) -> impl futures::Future<Output = Result<Option<T>, EnvError>>
+            where
+                for<'de> T: serde::Deserialize<'de> + 'static,
+            {
+                WebEnv::get_storage::<T>(key).or_else(move |error| {
+                    tracing::error!(
+                        %key,
+                        ?error,
+                        "Failed to read localStorage bucket; falling back to default"
+                    );
+                    future::ok(None)
+                })
+            }
+
             let storage_result = try_join!(
-                WebEnv::get_storage::<Profile>(PROFILE_STORAGE_KEY),
-                WebEnv::get_storage::<LibraryBucket>(LIBRARY_RECENT_STORAGE_KEY),
-                WebEnv::get_storage::<LibraryBucket>(LIBRARY_STORAGE_KEY),
-                WebEnv::get_storage::<StreamsBucket>(STREAMS_STORAGE_KEY),
-                WebEnv::get_storage::<ContentSettingsBucket>(CONTENT_SETTINGS_STORAGE_KEY),
-                WebEnv::get_storage::<StreamPresetsBucket>(STREAM_PRESETS_STORAGE_KEY),
-                WebEnv::get_storage::<ServerUrlsBucket>(STREAMING_SERVER_URLS_STORAGE_KEY),
-                WebEnv::get_storage::<NotificationsBucket>(NOTIFICATIONS_STORAGE_KEY),
-                WebEnv::get_storage::<SearchHistoryBucket>(SEARCH_HISTORY_STORAGE_KEY),
-                WebEnv::get_storage::<DismissedEventsBucket>(DISMISSED_EVENTS_STORAGE_KEY),
-                WebEnv::get_storage::<RemoteConfigBucket>(REMOTE_CONFIG_STORAGE_KEY)
-                    .or_else(|_| future::ok(None)),
+                get_storage_or_recover::<Profile>(PROFILE_STORAGE_KEY),
+                get_storage_or_recover::<LibraryBucket>(LIBRARY_RECENT_STORAGE_KEY),
+                get_storage_or_recover::<LibraryBucket>(LIBRARY_STORAGE_KEY),
+                get_storage_or_recover::<StreamsBucket>(STREAMS_STORAGE_KEY),
+                get_storage_or_recover::<ContentSettingsBucket>(CONTENT_SETTINGS_STORAGE_KEY),
+                get_storage_or_recover::<StreamPresetsBucket>(STREAM_PRESETS_STORAGE_KEY),
+                get_storage_or_recover::<ServerUrlsBucket>(STREAMING_SERVER_URLS_STORAGE_KEY),
+                get_storage_or_recover::<NotificationsBucket>(NOTIFICATIONS_STORAGE_KEY),
+                get_storage_or_recover::<SearchHistoryBucket>(SEARCH_HISTORY_STORAGE_KEY),
+                get_storage_or_recover::<DismissedEventsBucket>(DISMISSED_EVENTS_STORAGE_KEY),
+                get_storage_or_recover::<RemoteConfigBucket>(REMOTE_CONFIG_STORAGE_KEY),
             );
             match storage_result {
                 Ok((

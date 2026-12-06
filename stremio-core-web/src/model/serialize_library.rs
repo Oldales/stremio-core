@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use crate::model::deep_links_ext::DeepLinksExt;
 #[cfg(feature = "wasm")]
 use gloo_utils::format::JsValueSerdeExt;
@@ -15,6 +16,14 @@ mod model {
     use super::*;
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
+    pub struct LibraryItemState<'a> {
+        pub video_id: Option<&'a String>,
+        pub time_offset: u64,
+        pub duration: u64,
+        pub last_watched: Option<&'a DateTime<Utc>>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct LibraryItem<'a> {
         #[serde(rename = "_id")]
         pub id: &'a String,
@@ -25,6 +34,7 @@ mod model {
         pub notifications: usize,
         pub progress: f64,
         pub watched: bool,
+        pub state: LibraryItemState<'a>,
         pub deep_links: LibraryItemDeepLinks,
     }
     #[derive(Serialize)]
@@ -120,6 +130,12 @@ pub fn serialize_library<F>(
                         .map_or(0, |item| item.len()),
                     progress: library_item.progress(),
                     watched: library_item.watched(),
+                    state: model::LibraryItemState {
+                        video_id: library_item.state.video_id.as_ref(),
+                        time_offset: library_item.state.time_offset,
+                        duration: library_item.state.duration,
+                        last_watched: library_item.state.last_watched.as_ref(),
+                    },
                     deep_links: LibraryItemDeepLinks::from((
                         library_item,
                         streams_item,

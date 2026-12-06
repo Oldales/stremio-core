@@ -321,7 +321,7 @@ fn catalogs_update<E: Env + 'static>(
                                 .map(|page| (vec![page.to_owned()], None))
                         })
                         .unwrap_or_else(|| match range {
-                            Some(range) if range.start <= index && index <= range.end => (
+                            Some(range) if range.start <= index && index < range.end => (
                                 vec![ResourceLoadable {
                                     request: request.to_owned(),
                                     content: Some(Loadable::Loading),

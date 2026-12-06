@@ -25,6 +25,7 @@ pub fn serialize_continue_watching_preview(
 }
 
 mod model {
+    use chrono::{DateTime, Utc};
     use serde::Serialize;
     use url::Url;
 
@@ -188,12 +189,18 @@ mod model {
     #[serde(rename_all = "camelCase")]
     pub struct LibraryItemState<'a> {
         pub video_id: Option<&'a String>,
+        pub time_offset: u64,
+        pub duration: u64,
+        pub last_watched: Option<&'a DateTime<Utc>>,
     }
 
     impl<'a> From<&'a stremio_core::types::library::LibraryItemState> for LibraryItemState<'a> {
         fn from(state: &'a stremio_core::types::library::LibraryItemState) -> Self {
             Self {
                 video_id: state.video_id.as_ref(),
+                time_offset: state.time_offset,
+                duration: state.duration,
+                last_watched: state.last_watched.as_ref(),
             }
         }
     }

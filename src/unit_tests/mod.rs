@@ -19,3 +19,4 @@ mod player;
 mod search_suggestions;
 mod serde;
 mod streaming_server;
+mod track_b;

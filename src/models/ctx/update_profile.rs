@@ -397,13 +397,19 @@ pub fn update_profile<E: Env + 'static>(
             Effects::one(push_profile_to_storage::<E>(profile)).unchanged()
         }
         Msg::Internal(Internal::ProfileSwitched { auth, master_key }) => {
+            let same_uid = profile.uid().as_ref() == Some(&auth.user.id);
             let (settings, inactive_settings) =
                 profile.settings_for(Some(&auth.user.id), profile.settings.clone());
             let next_profile = Profile {
                 auth: Some(auth.to_owned()),
                 master_key: master_key.to_owned(),
-                addons: vec![],
+                addons: if same_uid {
+                    profile.addons.clone()
+                } else {
+                    vec![]
+                },
                 addons_locked: false,
+                addons_loading: true,
                 settings,
                 inactive_settings,
             };
@@ -519,6 +525,7 @@ pub fn update_profile<E: Env + 'static>(
                     auth: Some(auth.to_owned()),
                     addons: addons_result.to_owned().unwrap_or(OFFICIAL_ADDONS.clone()),
                     addons_locked: addons_result.is_err(),
+                    addons_loading: false,
                     settings,
                     inactive_settings,
                 };
@@ -576,13 +583,22 @@ pub fn update_profile<E: Env + 'static>(
 
             // on successful AddonsApi result, unlock the addons if they have been locked
             // on failed AddonsApi result, lock the addons
+            let was_loading = profile.addons_loading;
+            profile.addons_loading = false;
             profile.addons_locked = result.is_err();
             let addons_locked_event = Event::UserAddonsLocked {
                 addons_locked: profile.addons_locked,
             };
             let addons_locked_effects = Effects::msg(Msg::Event(addons_locked_event)).unchanged();
+            let loading_effects = if was_loading {
+                Effects::none()
+            } else {
+                Effects::none().unchanged()
+            };
 
-            addons_locked_effects.join(profile_effects)
+            addons_locked_effects
+                .join(profile_effects)
+                .join(loading_effects)
         }
         Msg::Internal(Internal::UserAPIResult {
             request: APIRequest::GetUser { auth_key },

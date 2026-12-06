@@ -31,6 +31,9 @@ pub struct Profile {
     /// if they install a new addon locally when we have defaulted to the official ones
     #[serde(default)]
     pub addons_locked: bool,
+    /// Non-persisted flag indicating addons are being fetched after a profile switch
+    #[serde(skip)]
+    pub addons_loading: bool,
     pub settings: Settings,
     /// Settings of the other users that were active on this device, keyed by user id
     #[serde(
@@ -48,6 +51,7 @@ impl Default for Profile {
             master_key: None,
             addons: OFFICIAL_ADDONS.to_owned(),
             addons_locked: false,
+            addons_loading: false,
             settings: Settings::default(),
             inactive_settings: BTreeMap::new(),
         }
