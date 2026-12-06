@@ -155,7 +155,7 @@ fn late_settings_failure_does_not_override_a_newer_save() {
     let _guard = TestEnv::reset().unwrap();
     let ctx = Ctx::default();
     let mut server = ready_server(&ctx);
-    server.base_url = Some(Url::parse("http://127.0.0.1:11470").unwrap());
+    server.base_url = Some("http://127.0.0.1:11470".parse().unwrap());
     server.playback_devices = Loadable::Ready(vec![]);
     *FETCH_HANDLER.write().unwrap() = Box::new(|request| {
         let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
