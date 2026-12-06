@@ -893,6 +893,9 @@ fn f6_env_error_fetch_timeout_code_9() {
 #[test]
 fn f7_stale_probe_does_not_clobber_inflight_update_settings() {
     let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    *FETCH_HANDLER.write().unwrap() = Box::new(|_request| {
+        future::err(EnvError::Fetch("stubbed".to_owned())).boxed_env()
+    });
     let ctx = Ctx::default();
     let url = ctx.profile.settings.streaming_server_url.clone();
     let old_settings = StreamingServerSettings {
