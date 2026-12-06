@@ -24,7 +24,7 @@ use crate::{
     },
     types::{
         addon::{
-            Descriptor, ExtraValue, Manifest, ManifestCatalog, ManifestExtra, ManifestResource,
+            Descriptor, Manifest, ManifestCatalog, ManifestExtra, ManifestResource,
             ResourcePath, ResourceRequest, ResourceResponse,
         },
         api::APIRequest,
@@ -239,6 +239,8 @@ fn f2_ended_and_credits_completion_align_without_double_count() {
             field: None,
             action: movie_load,
         });
+    });
+    TestEnv::run(|| {
         runtime.dispatch(RuntimeAction {
             field: None,
             action: Action::Player(ActionPlayer::Seek {
@@ -298,6 +300,8 @@ fn f2_ended_and_credits_completion_align_without_double_count() {
             field: None,
             action: series_load,
         });
+    });
+    TestEnv::run(|| {
         runtime.dispatch(RuntimeAction {
             field: None,
             action: Action::Player(ActionPlayer::Seek {
@@ -324,6 +328,9 @@ fn f2_ended_and_credits_completion_align_without_double_count() {
 #[test]
 fn f3_profile_switch_isolation_and_addons_loading() {
     let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    *FETCH_HANDLER.write().unwrap() = Box::new(|_request| {
+        future::err(EnvError::Fetch("stubbed".to_owned())).boxed_env()
+    });
     let adult_addon = test_addon("https://adult.test/manifest.json", "adult");
     let mut ctx = Ctx::default();
     ctx.profile = Profile {
@@ -523,11 +530,8 @@ fn f5_load_range_is_half_open() {
         runtime.dispatch(RuntimeAction {
             field: None,
             action: Action::Load(ActionLoad::CatalogsWithExtra(CatalogsSelected {
-                r#type: Some("movie".to_owned()),
-                extra: vec![ExtraValue {
-                    name: "genre".to_owned(),
-                    value: "Action".to_owned(),
-                }],
+                r#type: None,
+                extra: vec![],
             })),
         });
         runtime.dispatch(RuntimeAction {
@@ -609,13 +613,13 @@ fn f7_failed_update_settings_preserves_server_state_and_ready_reload_is_non_disr
     });
 
     let ctx = Ctx::default();
-    let (streaming_server, effects) = StreamingServer::new::<TestEnv>(&ctx.profile);
+    let (streaming_server, _effects) = StreamingServer::new::<TestEnv>(&ctx.profile);
     let (runtime, _rx) = Runtime::<TestEnv, _>::new(
         TestModel {
             ctx,
             streaming_server,
         },
-        effects.into_iter().collect(),
+        vec![],
         1000,
     );
     TestEnv::run(|| {

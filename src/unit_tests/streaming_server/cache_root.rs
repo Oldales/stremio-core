@@ -192,10 +192,10 @@ fn late_settings_failure_does_not_override_a_newer_save() {
 
     let current = submit(&mut server, 8192.0);
     update(&mut server, &block_on(current), &ctx);
-    assert_eq!(
-        server.settings,
-        Loadable::Err(EnvError::Fetch("Settings rejected".to_owned()))
-    );
+    // F-7: failed UpdateSettings restores the last confirmed settings without wiping the model.
+    assert_eq!(server.settings.ready().unwrap().cache_size, Some(4096.0));
+    assert!(server.playback_devices.is_ready());
+    assert!(server.base_url.is_some());
 }
 
 #[test]

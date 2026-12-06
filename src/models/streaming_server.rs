@@ -197,7 +197,9 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
             {
                 let cache_root_changed =
                     self.settings.ready().unwrap().cache_root != settings.cache_root;
-                self.prev_settings = self.settings.ready().cloned();
+                if self.prev_settings.is_none() {
+                    self.prev_settings = self.settings.ready().cloned();
+                }
                 let settings_effects =
                     eq_update(&mut self.settings, Loadable::Ready(settings.to_owned()));
                 let remote_url_effects =
