@@ -156,6 +156,9 @@ pub struct Player {
     /// Last streaming server URL observed by Player, so URL changes reset readiness.
     #[serde(skip)]
     pub streaming_server_url: Option<Url>,
+    /// Highest streaming server settings probe generation observed by Player.
+    #[serde(skip)]
+    pub streaming_server_probe_generation: Option<u64>,
 }
 
 impl<E: Env + 'static> UpdateWithCtx<E> for Player {
@@ -724,6 +727,13 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
                     } else {
                         video_id.as_str()
                     };
+                    if self.ended
+                        && !library_item.is_live()
+                        && (*duration == 0
+                            || (*time as f64) > (*duration as f64) * CREDITS_THRESHOLD_COEF)
+                    {
+                        return Effects::none().unchanged();
+                    }
                     // if we've selected a new video (like the next episode)
                     library_item.state.last_watched = Some(E::now());
                     if library_item.state.video_id.as_deref() != Some(video_id) {
@@ -1320,9 +1330,13 @@ impl<E: Env + 'static> UpdateWithCtx<E> for Player {
 
                 eq_update(&mut self.video_info, Some(video_info_next))
             }
-            Msg::Internal(Internal::StreamingServerSettingsResult(url, result))
-                if *url == ctx.profile.settings.streaming_server_url =>
+            Msg::Internal(Internal::StreamingServerSettingsResult(url, generation, result))
+                if *url == ctx.profile.settings.streaming_server_url
+                    && self
+                        .streaming_server_probe_generation
+                        .map_or(true, |last| *generation >= last) =>
             {
+                self.streaming_server_probe_generation = Some(*generation);
                 self.streaming_server_url = Some(url.to_owned());
                 let next_ready = result.is_ok();
                 if self.streaming_server_ready != next_ready {

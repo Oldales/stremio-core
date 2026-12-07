@@ -839,6 +839,7 @@ fn f4_profile_changed_url_resets_streaming_server_ready() {
         &mut player,
         &Msg::Internal(Internal::StreamingServerSettingsResult(
             old_url.clone(),
+            0,
             Ok(SettingsResponse {
                 base_url: old_url,
                 values: StreamingServerSettings {
@@ -918,6 +919,7 @@ fn f7_stale_probe_does_not_clobber_inflight_update_settings() {
         &mut server,
         &Msg::Internal(Internal::StreamingServerSettingsResult(
             url.clone(),
+            0,
             Ok(SettingsResponse {
                 base_url: url.clone(),
                 values: old_settings.clone(),
@@ -926,7 +928,7 @@ fn f7_stale_probe_does_not_clobber_inflight_update_settings() {
         )),
         &ctx,
     );
-    // Start a non-disruptive Reload (sets probing = true), then user saves new settings before probe returns.
+    // Start a non-disruptive Reload (sets probing = true, probe gen = 1), then user saves new settings before probe returns.
     let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
         &mut server,
         &Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)),
@@ -946,6 +948,7 @@ fn f7_stale_probe_does_not_clobber_inflight_update_settings() {
         &mut server,
         &Msg::Internal(Internal::StreamingServerSettingsResult(
             url.clone(),
+            1,
             Ok(SettingsResponse {
                 base_url: url,
                 values: old_settings,
@@ -1154,6 +1157,7 @@ fn f7_err_probe_during_inflight_save_marks_server_offline() {
         &mut server,
         &Msg::Internal(Internal::StreamingServerSettingsResult(
             url.clone(),
+            0,
             Ok(SettingsResponse {
                 base_url: url.clone(),
                 values: old_settings.clone(),
@@ -1162,7 +1166,7 @@ fn f7_err_probe_during_inflight_save_marks_server_offline() {
         )),
         &ctx,
     );
-    // Start a non-disruptive Reload, then user saves new settings (sets probing = false, gen = 1).
+    // Start a non-disruptive Reload (probe gen = 1), then user saves new settings (sets probing = false, update gen = 1).
     let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
         &mut server,
         &Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)),
@@ -1177,11 +1181,12 @@ fn f7_err_probe_during_inflight_save_marks_server_offline() {
         )),
         &ctx,
     );
-    // Server dies -> Reload probe returns Err even though probing == false.
+    // Server dies -> current Reload probe (gen 1) returns Err even though probing == false.
     let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
         &mut server,
         &Msg::Internal(Internal::StreamingServerSettingsResult(
             url.clone(),
+            1,
             Err(EnvError::Fetch("connection refused".to_owned())),
         )),
         &ctx,
@@ -1207,4 +1212,443 @@ fn f7_err_probe_during_inflight_save_marks_server_offline() {
         "Failed UpdateSettingsResult after Err probe must not resurrect Ready settings"
     );
     assert!(server.base_url.is_none());
+}
+
+#[test]
+fn f2_series_ended_then_late_time_changed_and_unload_never_double_counts() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    let watched_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watched_requests_handler = std::sync::Arc::clone(&watched_requests);
+
+    #[derive(Model, Default, Clone, Debug)]
+    #[model(TestEnv)]
+    struct TestModel {
+        ctx: Ctx,
+        player: Player,
+    }
+
+    *FETCH_HANDLER.write().unwrap() = Box::new(move |request: Request| match request {
+        Request { url, .. } if url.ends_with("/meta/series/tt_s3.json") => future::ok(Box::new(
+            ResourceResponse::Meta {
+                meta: MetaItem {
+                    preview: MetaItemPreview {
+                        id: "tt_s3".to_owned(),
+                        r#type: "series".to_owned(),
+                        name: "Series 3".to_owned(),
+                        ..Default::default()
+                    },
+                    videos: vec![
+                        Video {
+                            id: "tt_s3:1:1".to_owned(),
+                            title: "E1".to_owned(),
+                            released: None,
+                            overview: None,
+                            thumbnail: None,
+                            streams: vec![],
+                            series_info: Some(SeriesInfo {
+                                season: 1,
+                                episode: 1,
+                            }),
+                            epg_info: None,
+                            trailer_streams: vec![],
+                        },
+                        Video {
+                            id: "tt_s3:1:2".to_owned(),
+                            title: "E2".to_owned(),
+                            released: None,
+                            overview: None,
+                            thumbnail: None,
+                            streams: vec![],
+                            series_info: Some(SeriesInfo {
+                                season: 1,
+                                episode: 2,
+                            }),
+                            epg_info: None,
+                            trailer_streams: vec![],
+                        },
+                    ],
+                },
+            },
+        )
+            as Box<dyn Any + Send>)
+        .boxed_env(),
+        Request { url, .. } if url.ends_with("/meta/movie/tt_m3.json") => future::ok(Box::new(
+            ResourceResponse::Meta {
+                meta: MetaItem {
+                    preview: MetaItemPreview {
+                        id: "tt_m3".to_owned(),
+                        r#type: "movie".to_owned(),
+                        name: "Movie 3".to_owned(),
+                        ..Default::default()
+                    },
+                    videos: vec![],
+                },
+            },
+        )
+            as Box<dyn Any + Send>)
+        .boxed_env(),
+        Request { url, .. } if url.ends_with("/api/send") => {
+            watched_requests_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            future::ok(Box::new(crate::types::rating::RatingSendResponse {
+                message: "ok".to_owned(),
+                rating: None,
+                action: None,
+            }) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } if url.contains("/api/datastorePut") => {
+            future::ok(Box::new(crate::types::api::APIResult::Ok(
+                crate::types::api::SuccessResponse {
+                    success: crate::types::True {},
+                },
+            )) as Box<dyn Any + Send>)
+            .boxed_env()
+        }
+        Request { url, .. } => {
+            future::err(EnvError::Fetch(format!("stubbed: {url}"))).boxed_env()
+        }
+    });
+
+    let addon = test_addon("https://addon.test/manifest.json", "addon");
+    let mut ctx = Ctx::default();
+    ctx.profile.auth = Some(Auth {
+        key: AuthKey("auth_key_1".to_owned()),
+        user: test_user("u1"),
+    });
+    ctx.profile.addons = vec![addon];
+
+    let (runtime, _rx) = Runtime::<TestEnv, _>::new(
+        TestModel {
+            ctx,
+            player: Player::default(),
+        },
+        vec![],
+        1000,
+    );
+
+    // 1. Series E1 ends -> advances to E2; trailing near-EOF TimeChanged(999/1000) + Unload
+    //    must NOT switch back to E1 or double-count.
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: Stream {
+                    source: StreamSource::Url {
+                        url: Url::parse("https://cdn.test/s3e1.mp4").unwrap(),
+                    },
+                    name: None,
+                    description: None,
+                    thumbnail: None,
+                    subtitles: vec![],
+                    behavior_hints: Default::default(),
+                },
+                stream_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "series", "tt_s3:1:1"),
+                }),
+                meta_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(META_RESOURCE_NAME, "series", "tt_s3"),
+                }),
+                subtitles_path: None,
+            }))),
+        });
+    });
+
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 800_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Ended),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::TimeChanged {
+                time: 999_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+
+    {
+        let model = runtime.model().unwrap();
+        let item = model.ctx.library.items.get("tt_s3").expect("saved series");
+        assert_eq!(item.state.video_id.as_deref(), Some("tt_s3:1:2"));
+        assert_eq!(item.state.time_offset, 1, "late EOF tick must not overwrite E2 offset");
+        assert_eq!(item.state.times_watched, 1, "late EOF tick must not double-count series");
+        assert_eq!(
+            watched_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "late EOF tick must not trigger a second send_watched"
+        );
+    }
+
+    // 2. Genuine rewatch after Ended (time <= 0.9 * duration) switches back to E1,
+    //    clears ended, and unloading before credits does not double-count.
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: Stream {
+                    source: StreamSource::Url {
+                        url: Url::parse("https://cdn.test/s3e1.mp4").unwrap(),
+                    },
+                    name: None,
+                    description: None,
+                    thumbnail: None,
+                    subtitles: vec![],
+                    behavior_hints: Default::default(),
+                },
+                stream_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "series", "tt_s3:1:1"),
+                }),
+                meta_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(META_RESOURCE_NAME, "series", "tt_s3"),
+                }),
+                subtitles_path: None,
+            }))),
+        });
+    });
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 800_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Ended),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::TimeChanged {
+                time: 10_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        assert!(!model.player.ended, "rewatch tick before credits must clear ended");
+        assert_eq!(
+            model.player.library_item.as_ref().unwrap().state.video_id.as_deref(),
+            Some("tt_s3:1:1"),
+            "rewatch tick before credits must switch back to E1"
+        );
+    }
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        let item = model.ctx.library.items.get("tt_s3").expect("saved series");
+        assert_eq!(item.state.video_id.as_deref(), Some("tt_s3:1:1"));
+        assert_eq!(item.state.time_offset, 10_000);
+        assert_eq!(item.state.times_watched, 2, "unloading rewatch at 1% must not add extra count");
+    }
+
+    // 3. Movie late post-EOF TimeChanged after Ended must keep time_offset == 0.
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(PlayerSelected {
+                stream: Stream {
+                    source: StreamSource::Url {
+                        url: Url::parse("https://cdn.test/m3.mp4").unwrap(),
+                    },
+                    name: None,
+                    description: None,
+                    thumbnail: None,
+                    subtitles: vec![],
+                    behavior_hints: Default::default(),
+                },
+                stream_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(STREAM_RESOURCE_NAME, "movie", "tt_m3"),
+                }),
+                meta_request: Some(ResourceRequest {
+                    base: Url::parse("https://addon.test/manifest.json").unwrap(),
+                    path: ResourcePath::without_extra(META_RESOURCE_NAME, "movie", "tt_m3"),
+                }),
+                subtitles_path: None,
+            }))),
+        });
+    });
+    TestEnv::run(|| {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Seek {
+                time: 800_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::Ended),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Player(ActionPlayer::TimeChanged {
+                time: 999_000,
+                duration: 1_000_000,
+                device: "test".to_owned(),
+            }),
+        });
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Unload,
+        });
+    });
+    {
+        let model = runtime.model().unwrap();
+        let item = model.ctx.library.items.get("tt_m3").expect("saved movie");
+        assert_eq!(item.state.time_offset, 0, "movie late EOF tick must keep time_offset == 0");
+        assert_eq!(item.state.times_watched, 1);
+    }
+}
+
+#[test]
+fn f7_older_err_probe_does_not_clobber_newer_ok_probe_or_inflight_save() {
+    let _env_mutex = TestEnv::reset().expect("Should have exclusive lock to TestEnv");
+    *FETCH_HANDLER.write().unwrap() = Box::new(|_request| {
+        future::err(EnvError::Fetch("stubbed".to_owned())).boxed_env()
+    });
+    let ctx = Ctx::default();
+    let url = ctx.profile.settings.streaming_server_url.clone();
+    let settings = StreamingServerSettings {
+        app_path: String::new(),
+        cache_root: "/cache".to_owned(),
+        server_version: "4.20.17".to_owned(),
+        cache_size: Some(2_000_000_000.0),
+        bt_max_connections: 55,
+        bt_handshake_timeout: 20000,
+        bt_request_timeout: 4000,
+        bt_download_speed_soft_limit: 0.0,
+        bt_download_speed_hard_limit: 0.0,
+        bt_min_peers_for_stable: 5,
+        proxy_streams_enabled: false,
+        remote_https: None,
+        transcode_profile: None,
+    };
+    let (mut server, _) = StreamingServer::new::<TestEnv>(&ctx.profile);
+    // Initial probe (gen 0) fails -> server is Err.
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            0,
+            Err(EnvError::Fetch("initial offline".to_owned())),
+        )),
+        &ctx,
+    );
+    assert!(server.settings.is_err());
+
+    // Two overlapping Reloads: Probe 1 (gen 1) and Probe 2 (gen 2).
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)),
+        &ctx,
+    );
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(ActionStreamingServer::Reload)),
+        &ctx,
+    );
+
+    // Probe 2 (gen 2) succeeds first -> server is Ready.
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            2,
+            Ok(SettingsResponse {
+                base_url: url.clone(),
+                values: settings.clone(),
+                options: vec![],
+            }),
+        )),
+        &ctx,
+    );
+    assert!(server.settings.is_ready());
+    assert!(server.base_url.is_some());
+
+    // User starts UpdateSettings(88) (update gen 3 after 2 non-ready Reloads + 1 save).
+    let mut updated = settings.clone();
+    updated.bt_max_connections = 88;
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Action(Action::StreamingServer(
+            ActionStreamingServer::UpdateSettings(updated),
+        )),
+        &ctx,
+    );
+
+    // Older Probe 1 (gen 1) finally times out with Err -> must be ignored!
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut server,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            1,
+            Err(EnvError::FetchTimeout("60s".to_owned())),
+        )),
+        &ctx,
+    );
+    assert!(
+        server.settings.is_ready(),
+        "Older Err probe (gen 1) must not overwrite newer Ok probe (gen 2)"
+    );
+    assert!(server.base_url.is_some());
+    assert_eq!(server.settings.ready().unwrap().bt_max_connections, 88);
+
+    // Player monotonic probe guard: after gen 2 Ok, older gen 1 Err must not flip ready to false.
+    let mut player = Player::default();
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut player,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url.clone(),
+            2,
+            Ok(SettingsResponse {
+                base_url: url.clone(),
+                values: settings,
+                options: vec![],
+            }),
+        )),
+        &ctx,
+    );
+    assert!(player.streaming_server_ready);
+    let _ = crate::runtime::UpdateWithCtx::<TestEnv>::update(
+        &mut player,
+        &Msg::Internal(Internal::StreamingServerSettingsResult(
+            url,
+            1,
+            Err(EnvError::FetchTimeout("60s".to_owned())),
+        )),
+        &ctx,
+    );
+    assert!(
+        player.streaming_server_ready,
+        "Older Err probe (gen 1) must not flip Player.streaming_server_ready back to false"
+    );
 }

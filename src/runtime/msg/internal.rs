@@ -138,7 +138,7 @@ pub enum Internal {
     /// Result for loading link data.
     LinkDataResult(String, Result<LinkDataResponse, LinkError>),
     /// Result for loading streaming server settings.
-    StreamingServerSettingsResult(Url, Result<SettingsResponse, EnvError>),
+    StreamingServerSettingsResult(Url, u64, Result<SettingsResponse, EnvError>),
     /// Result for loading streaming server base url.
     StreamingServerBaseURLResult(Url, Result<Url, EnvError>),
     // Result for loading streaming server playback devices.

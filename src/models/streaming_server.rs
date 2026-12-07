@@ -55,6 +55,8 @@ pub struct StreamingServer {
     #[serde(skip)]
     settings_update_generation: u64,
     #[serde(skip)]
+    settings_probe_generation: u64,
+    #[serde(skip)]
     prev_settings: Option<Settings>,
     #[serde(skip)]
     probing: bool,
@@ -82,7 +84,7 @@ pub struct StreamingServer {
 impl StreamingServer {
     pub fn new<E: Env + 'static>(profile: &Profile) -> (Self, Effects) {
         let effects = Effects::many(vec![
-            get_settings::<E>(&profile.settings.streaming_server_url),
+            get_settings::<E>(&profile.settings.streaming_server_url, 0),
             get_playback_devices::<E>(&profile.settings.streaming_server_url, 0),
             get_network_info::<E>(&profile.settings.streaming_server_url),
             get_device_info::<E>(&profile.settings.streaming_server_url),
@@ -97,6 +99,7 @@ impl StreamingServer {
                 settings: Loadable::Loading,
                 settings_options: vec![],
                 settings_update_generation: 0,
+                settings_probe_generation: 0,
                 prev_settings: None,
                 probing: true,
                 cache_root_update: None,
@@ -132,6 +135,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 if !save_in_flight {
                     self.probing = true;
                 }
+                self.settings_probe_generation += 1;
                 self.cache_root_update_generation += 1;
                 self.cache_root_update = None;
                 let (
@@ -162,7 +166,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 };
                 self.playback_devices_generation += 1;
                 let mut effects_vec = vec![
-                    get_settings::<E>(&self.selected.transport_url),
+                    get_settings::<E>(&self.selected.transport_url, self.settings_probe_generation),
                     get_playback_devices::<E>(
                         &self.selected.transport_url,
                         self.playback_devices_generation,
@@ -489,6 +493,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 self.settings = Loadable::Loading;
                 self.settings_options = vec![];
                 self.settings_update_generation += 1;
+                self.settings_probe_generation += 1;
                 self.prev_settings = None;
                 self.probing = true;
                 self.cache_root_update_generation += 1;
@@ -502,7 +507,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 self.downloads = None;
                 self.playback_devices_generation += 1;
                 let mut effects_vec = vec![
-                    get_settings::<E>(&self.selected.transport_url),
+                    get_settings::<E>(&self.selected.transport_url, self.settings_probe_generation),
                     get_playback_devices::<E>(
                         &self.selected.transport_url,
                         self.playback_devices_generation,
@@ -515,8 +520,9 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
                 }
                 Effects::many(effects_vec)
             }
-            Msg::Internal(Internal::StreamingServerSettingsResult(url, result))
+            Msg::Internal(Internal::StreamingServerSettingsResult(url, generation, result))
                 if self.selected.transport_url == *url
+                    && self.settings_probe_generation == *generation
                     && (self.settings.is_loading() || self.probing || result.is_err()) =>
             {
                 self.probing = false;
@@ -727,7 +733,7 @@ impl<E: Env + 'static> UpdateWithCtx<E> for StreamingServer {
     }
 }
 
-fn get_settings<E: Env + 'static>(url: &Url) -> Effect {
+fn get_settings<E: Env + 'static>(url: &Url, generation: u64) -> Effect {
     let endpoint = url.join("settings").expect("url builder failed");
     let request = Request::get(endpoint.as_str())
         .body(())
@@ -736,7 +742,7 @@ fn get_settings<E: Env + 'static>(url: &Url) -> Effect {
         E::fetch::<_, SettingsResponse>(request)
             .map(enclose!((url) move |result| {
                 Msg::Internal(Internal::StreamingServerSettingsResult(
-                    url, result,
+                    url, generation, result,
                 ))
             }))
             .boxed_env(),
