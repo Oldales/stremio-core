@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [profile.release]
 lto = true
-opt-level = 's'
+opt-level = 'z'
 codegen-units = 1
 
 [workspace]
