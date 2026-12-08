@@ -9,11 +9,12 @@ use {gloo_utils::format::JsValueSerdeExt, wasm_bindgen::JsValue};
 use stremio_core::deep_links::{StreamDeepLinks, VideoDeepLinks};
 use stremio_core::models::common::{Loadable, ResourceError, ResourceLoadable};
 use stremio_core::models::ctx::Ctx;
-use stremio_core::models::player::Player;
+use stremio_core::models::player::{stream_skips_server_proxy, Player, Selected as PlayerSelected};
 use stremio_core::models::streaming_server::StreamingServer;
 use stremio_core::types::{
     addon::{ResourcePath, ResourceRequest},
-    streams::StreamItemState,
+    resource::Stream as CoreStream,
+    streams::{ConvertedStreamSource, StreamItemState},
 };
 
 use crate::model::deep_links_ext::DeepLinksExt;
@@ -144,6 +145,26 @@ mod model {
     }
 }
 
+/// Serializes `player.stream` for Web/Desktop using Core's exact F-4 rule (`stream_skips_server_proxy`).
+/// Keeps `behavior_hints.proxy_headers` iff Core converted the stream directly via `convert(None)`;
+/// strips them whenever Core routed the stream through the streaming server proxy URL so
+/// `stremio-video` does not apply them a second time.
+pub fn serialize_player_stream(
+    selected: Option<&PlayerSelected>,
+    stream: &CoreStream<ConvertedStreamSource>,
+    streaming_server_ready: bool,
+) -> CoreStream<ConvertedStreamSource> {
+    if stream_skips_server_proxy(selected, streaming_server_ready) {
+        stream.clone()
+    } else {
+        let mut converted = stream.clone();
+        // make sure we clear any proxy_headers as they have already been applied by core
+        // stremio-video can apply them a second time if they exist.
+        converted.behavior_hints.proxy_headers = None;
+        converted
+    }
+}
+
 #[cfg(feature = "wasm")]
 pub fn serialize_player<E: stremio_core::runtime::Env + 'static>(
     player: &Player,
@@ -174,26 +195,11 @@ pub fn serialize_player<E: stremio_core::runtime::Env + 'static>(
         }),
         stream: player.stream.as_ref().map(|stream| {
             stream.as_ref().map(|(_urls, stream)| {
-                let is_direct_http_proxy = player.selected.as_ref().is_some_and(|selected| {
-                    matches!(
-                        &selected.stream.source,
-                        stremio_core::types::resource::StreamSource::Url { url }
-                            if url.scheme() == "http" || url.scheme() == "https"
-                    ) && selected.stream.behavior_hints.proxy_headers.is_some()
-                });
-                let url_stream = if is_direct_http_proxy && streaming_server.base_url.is_none() {
-                    player
-                        .selected
-                        .as_ref()
-                        .and_then(|selected| selected.stream.convert(None).ok())
-                        .unwrap_or_else(|| stream.clone())
-                } else {
-                    let mut converted = stream.clone();
-                    // make sure we clear any proxy_headers as they have already been applied by core
-                    // stremio-video can apply them a second time if they exist.
-                    converted.behavior_hints.proxy_headers = None;
-                    converted
-                };
+                let url_stream = serialize_player_stream(
+                    player.selected.as_ref(),
+                    stream,
+                    player.streaming_server_ready,
+                );
 
                 model::Stream {
                     stream: Cow::Owned(url_stream),
@@ -447,4 +453,116 @@ pub fn serialize_player<E: stremio_core::runtime::Env + 'static>(
             }),
     })
     .expect("JsValue from model::Player")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serialize_player_stream;
+    use std::collections::HashMap;
+    use stremio_core::models::player::Selected as PlayerSelected;
+    use stremio_core::types::resource::{
+        Stream as CoreStream, StreamBehaviorHints, StreamProxyHeaders, StreamSource,
+    };
+    use stremio_core::types::streams::ConvertedStreamSource;
+    use url::Url;
+
+    fn direct_https_proxy_stream() -> CoreStream {
+        CoreStream {
+            source: StreamSource::Url {
+                url: Url::parse("https://cdn.example.com/video.mp4").unwrap(),
+            },
+            name: Some("Direct".to_owned()),
+            description: None,
+            thumbnail: None,
+            subtitles: vec![],
+            behavior_hints: StreamBehaviorHints {
+                not_web_ready: false,
+                binge_group: None,
+                country_whitelist: None,
+                proxy_headers: Some(StreamProxyHeaders {
+                    request: HashMap::from([("Authorization".to_owned(), "Bearer tok".to_owned())]),
+                    response: HashMap::new(),
+                }),
+                filename: None,
+                video_hash: None,
+                video_size: None,
+                other: HashMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn direct_https_stream_keeps_proxy_headers_when_server_not_ready() {
+        let stream = direct_https_proxy_stream();
+        let selected = PlayerSelected {
+            stream: stream.clone(),
+            stream_request: None,
+            meta_request: None,
+            subtitles_path: None,
+        };
+        // Core converted with None because streaming_server_ready = false (even when base_url is Some)
+        let converted = stream.convert(None).unwrap();
+        let out = serialize_player_stream(Some(&selected), &converted, false);
+        assert_eq!(out.behavior_hints.proxy_headers, stream.behavior_hints.proxy_headers);
+        match out.source {
+            ConvertedStreamSource::Url { url } => {
+                assert_eq!(url.as_str(), "https://cdn.example.com/video.mp4");
+            }
+            other => panic!("expected direct Url, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn direct_https_stream_strips_proxy_headers_when_server_ready() {
+        let stream = direct_https_proxy_stream();
+        let selected = PlayerSelected {
+            stream: stream.clone(),
+            stream_request: None,
+            meta_request: None,
+            subtitles_path: None,
+        };
+        let server_url = Url::parse("http://127.0.0.1:11470/").unwrap();
+        let converted = stream.convert(Some(&server_url)).unwrap();
+        let out = serialize_player_stream(Some(&selected), &converted, true);
+        assert_eq!(out.behavior_hints.proxy_headers, None);
+        match out.source {
+            ConvertedStreamSource::Url { url } => {
+                assert!(url.as_str().starts_with("http://127.0.0.1:11470/proxy/"));
+            }
+            other => panic!("expected proxied Url, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn torrent_stream_strips_proxy_headers_even_when_server_not_ready() {
+        let stream = CoreStream {
+            source: StreamSource::Torrent {
+                info_hash: [0x11; 20],
+                file_idx: Some(0),
+                announce: vec![],
+                file_must_include: vec![],
+            },
+            name: None,
+            description: None,
+            thumbnail: None,
+            subtitles: vec![],
+            behavior_hints: StreamBehaviorHints {
+                proxy_headers: Some(StreamProxyHeaders {
+                    request: HashMap::from([("X-Test".to_owned(), "1".to_owned())]),
+                    response: HashMap::new(),
+                }),
+                ..Default::default()
+            },
+        };
+        let selected = PlayerSelected {
+            stream: stream.clone(),
+            stream_request: None,
+            meta_request: None,
+            subtitles_path: None,
+        };
+        let server_url = Url::parse("http://127.0.0.1:11470/").unwrap();
+        let converted = stream.convert(Some(&server_url)).unwrap();
+        let out = serialize_player_stream(Some(&selected), &converted, false);
+        assert_eq!(out.behavior_hints.proxy_headers, None);
+    }
 }

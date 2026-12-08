@@ -1818,11 +1818,22 @@ fn library_item_state_update(
     }
 }
 
-fn is_direct_http_with_proxy_headers(stream: &Stream) -> bool {
+pub fn is_direct_http_with_proxy_headers(stream: &Stream) -> bool {
     matches!(
         &stream.source,
         StreamSource::Url { url } if url.scheme() == "http" || url.scheme() == "https"
     ) && stream.behavior_hints.proxy_headers.is_some()
+}
+
+/// Single source of truth for F-4 (shared with `stremio-core-web` `serialize_player`):
+/// true iff Core converts the selected stream with `convert(None)` — strictly direct
+/// `http(s)://` streams carrying `proxy_headers` while no streaming server is ready.
+pub fn stream_skips_server_proxy(
+    selected: Option<&Selected>,
+    streaming_server_ready: bool,
+) -> bool {
+    !streaming_server_ready
+        && selected.is_some_and(|selected| is_direct_http_with_proxy_headers(&selected.stream))
 }
 
 fn stream_update(
@@ -1837,7 +1848,7 @@ fn stream_update(
             // streaming server is reachable; torrents/archives/FTP/NZB/YouTube keep the server URL
             // so iOS LAN servers (where WKWebView blocks http:// probes) remain intact.
             let convert_url =
-                if !streaming_server_ready && is_direct_http_with_proxy_headers(&selected.stream) {
+                if stream_skips_server_proxy(Some(selected), streaming_server_ready) {
                     None
                 } else {
                     Some(streaming_server_url)

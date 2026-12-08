@@ -72,6 +72,8 @@ pub mod model {
     pub mod serialize_streaming_server;
 }
 
+pub mod storage_recovery;
+
 #[cfg(all(feature = "wasm", feature = "env"))]
 pub mod env;
 #[cfg(feature = "wasm")]

@@ -187,6 +187,15 @@ pub trait Env {
         Self: Sized,
     {
         Self::get_storage::<u32>(SCHEMA_VERSION_STORAGE_KEY)
+            .or_else(|error| async move {
+                match error {
+                    // Track B P2-4: corrupt schema_version (e.g. "{", "null", wrong type) must
+                    // recover as v0 so v1..SCHEMA_VERSION reset and upgrade cleanly instead of
+                    // aborting startup or misreporting StorageSchemaVersionDowngrade.
+                    EnvError::Serde(_) => Ok(None),
+                    other => Err(other),
+                }
+            })
             .and_then(|schema_version| async move {
                 let mut schema_version = schema_version.unwrap_or_default();
                 if schema_version > SCHEMA_VERSION {
@@ -2196,6 +2205,52 @@ mod test {
                 .get(PROFILE_STORAGE_KEY)
                 .expect("Should have the profile set"),
             "Profile should match"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_schema_version_recovers_to_latest() {
+        for raw in ["{", "null", "\"not-a-number\"", "-1"] {
+            let _test_env_guard = TestEnv::reset().expect("Should lock TestEnv");
+            {
+                let mut storage = STORAGE.write().expect("Should lock");
+                storage.insert(SCHEMA_VERSION_STORAGE_KEY.into(), raw.into());
+                storage.insert(PROFILE_STORAGE_KEY.into(), "{".into());
+            }
+
+            TestEnv::migrate_storage_schema()
+                .await
+                .unwrap_or_else(|err| panic!("corrupt schema_version {raw:?} should recover: {err:?}"));
+
+            assert_storage_schema_version(SCHEMA_VERSION);
+            let storage = STORAGE.read().expect("Should lock");
+            assert!(
+                !storage.contains_key(PROFILE_STORAGE_KEY),
+                "v1 reset clears profile when schema_version {raw:?} is corrupt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_future_schema_version_still_returns_downgrade() {
+        let _test_env_guard = TestEnv::reset().expect("Should lock TestEnv");
+        {
+            let mut storage = STORAGE.write().expect("Should lock");
+            storage.insert(
+                SCHEMA_VERSION_STORAGE_KEY.into(),
+                (SCHEMA_VERSION + 1).to_string(),
+            );
+        }
+
+        let err = TestEnv::migrate_storage_schema()
+            .await
+            .expect_err("valid future schema version must still return downgrade");
+        assert_eq!(
+            err,
+            crate::runtime::EnvError::StorageSchemaVersionDowngrade(
+                SCHEMA_VERSION + 1,
+                SCHEMA_VERSION,
+            )
         );
     }
 }

@@ -14,7 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use tracing::trace;
+use tracing::{error, trace};
 use url::Url;
 
 use wasm_bindgen::{closure::Closure, prelude::wasm_bindgen, JsCast, JsValue};
@@ -23,6 +23,7 @@ use web_sys::WorkerGlobalScope;
 
 use stremio_core::{
     analytics::Analytics,
+    constants::SCHEMA_VERSION_STORAGE_KEY,
     models::{ctx::Ctx, streaming_server::StreamingServer},
     runtime::{
         msg::{Action, ActionCtx, Event},
@@ -31,7 +32,7 @@ use stremio_core::{
     types::{api::AuthRequest, remote_config::ClientInfo, resource::StreamSource},
 };
 
-use crate::{event::UIEvent, model::WebModel};
+use crate::{event::UIEvent, model::WebModel, storage_recovery::recover_installation_id};
 
 const UNKNOWN_ERROR: &str = "Unknown Error";
 const INSTALLATION_ID_STORAGE_KEY: &str = "installation_id";
@@ -131,29 +132,64 @@ pub enum WebEnv {}
 impl WebEnv {
     /// Sets panic hook, enables logging
     pub fn init() -> TryEnvFuture<()> {
-        WebEnv::migrate_storage_schema()
-            .inspect(|migration_result| trace!("Migration result: {migration_result:?}",))
-            .and_then(|_| WebEnv::get_storage::<String>(INSTALLATION_ID_STORAGE_KEY))
-            .inspect(|installation_id_result| trace!("Migration: {installation_id_result:?}"))
-            .map_ok(|installation_id| {
-                installation_id.or_else(|| Some(hex::encode(WebEnv::random_buffer(10))))
-            })
-            .and_then(|installation_id| {
-                *INSTALLATION_ID
-                    .write()
-                    .expect("installation id write failed") = installation_id;
-                WebEnv::set_storage(
-                    INSTALLATION_ID_STORAGE_KEY,
-                    Some(&*INSTALLATION_ID.read().expect("installation id read failed")),
-                )
-            })
-            .inspect_ok(|_| {
-                WebEnv::set_interval(
-                    || WebEnv::exec_concurrent(WebEnv::send_next_analytics_batch()),
-                    Duration::from_secs(30),
+        WebEnv::init_with_recovery().map_ok(|_| ()).boxed_local()
+    }
+
+    /// Initializes WebEnv and returns the fixed names of any corrupt storage keys that were
+    /// recovered during startup (`schema_version`, `installation_id`).
+    pub fn init_with_recovery() -> TryEnvFuture<Vec<&'static str>> {
+        async move {
+            let mut recovered_keys = Vec::new();
+            if let Err(err @ EnvError::Serde(_)) =
+                WebEnv::get_storage::<u32>(SCHEMA_VERSION_STORAGE_KEY).await
+            {
+                error!(
+                    key = SCHEMA_VERSION_STORAGE_KEY,
+                    ?err,
+                    "Corrupt schema_version in localStorage; resetting schema migration"
                 );
-            })
-            .boxed_local()
+                recovered_keys.push(SCHEMA_VERSION_STORAGE_KEY);
+            }
+
+            let migration_result = WebEnv::migrate_storage_schema().await;
+            trace!("Migration result: {migration_result:?}");
+            migration_result?;
+
+            let installation_id_result =
+                WebEnv::get_storage::<String>(INSTALLATION_ID_STORAGE_KEY).await;
+            trace!("Migration: {installation_id_result:?}");
+            if let Err(ref err) = installation_id_result {
+                error!(
+                    key = INSTALLATION_ID_STORAGE_KEY,
+                    ?err,
+                    "Corrupt installation_id in localStorage; generating fresh id"
+                );
+            }
+            let (installation_id, id_recovered) = recover_installation_id(
+                installation_id_result,
+                || hex::encode(WebEnv::random_buffer(10)),
+            );
+            if id_recovered {
+                recovered_keys.push(INSTALLATION_ID_STORAGE_KEY);
+            }
+
+            *INSTALLATION_ID
+                .write()
+                .expect("installation id write failed") = Some(installation_id);
+            WebEnv::set_storage(
+                INSTALLATION_ID_STORAGE_KEY,
+                Some(&*INSTALLATION_ID.read().expect("installation id read failed")),
+            )
+            .await?;
+
+            WebEnv::set_interval(
+                || WebEnv::exec_concurrent(WebEnv::send_next_analytics_batch()),
+                Duration::from_secs(30),
+            );
+
+            Ok(recovered_keys)
+        }
+        .boxed_local()
     }
     pub fn get_location_hash() -> EnvFuture<'static, String> {
         get_location_hash()

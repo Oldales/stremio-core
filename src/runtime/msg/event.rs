@@ -188,6 +188,11 @@ pub enum Event {
         skipped: ImportAccountCounts,
     },
     AccountImportFailed,
+    /// Emitted on web startup when one or more corrupt storage keys were recovered/reset.
+    /// Carries fixed storage key names only, never stored values.
+    StorageRecovered {
+        keys: Vec<String>,
+    },
     Error {
         error: CtxError,
         source: Box<Event>,

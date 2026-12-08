@@ -1,6 +1,6 @@
 use std::sync::RwLock;
 
-use futures::{future, try_join, FutureExt, StreamExt, TryFutureExt};
+use futures::{future, try_join, FutureExt, StreamExt};
 use gloo_utils::format::JsValueSerdeExt;
 use once_cell::sync::Lazy;
 use serde::Serialize;
@@ -16,7 +16,10 @@ use stremio_core::{
         STREAMS_STORAGE_KEY, STREAM_PRESETS_STORAGE_KEY,
     },
     models::common::Loadable,
-    runtime::{msg::Action, Env, EnvError, Runtime, RuntimeAction, RuntimeEvent},
+    runtime::{
+        msg::{Action, Event, Msg},
+        Effect, Env, EnvError, Runtime, RuntimeAction, RuntimeEvent,
+    },
     types::{
         content_settings::ContentSettingsBucket,
         events::DismissedEventsBucket,
@@ -35,6 +38,7 @@ use stremio_core::{
 use crate::{
     env::WebEnv,
     model::{WebModel, WebModelField},
+    storage_recovery::assemble_recovered_buckets,
 };
 
 #[allow(clippy::type_complexity)]
@@ -109,21 +113,28 @@ pub async fn initialize_runtime(emit_to_ui: js_sys::Function) -> Result<(), JsVa
     };
 
     *RUNTIME.write().expect("runtime write failed") = Some(Loadable::Loading);
-    let env_init_result = WebEnv::init().await;
+    let env_init_result = WebEnv::init_with_recovery().await;
     match env_init_result {
-        Ok(_) => {
-            fn get_storage_or_recover<T>(key: &'static str) -> impl futures::Future<Output = Result<Option<T>, EnvError>>
+        Ok(init_recovered_keys) => {
+            async fn get_storage_or_recover<T>(
+                key: &'static str,
+            ) -> Result<(Option<T>, bool), EnvError>
             where
                 for<'de> T: serde::Deserialize<'de> + 'static,
             {
-                WebEnv::get_storage::<T>(key).or_else(move |error| {
-                    tracing::error!(
-                        %key,
-                        ?error,
-                        "Failed to read localStorage bucket; falling back to default"
-                    );
-                    future::ok(None)
-                })
+                match WebEnv::get_storage::<T>(key).await {
+                    Ok(value) => Ok((value, false)),
+                    Err(error) => {
+                        tracing::error!(
+                            %key,
+                            ?error,
+                            "Failed to read localStorage bucket; falling back to default"
+                        );
+                        // Best-effort clear so the next reload does not keep hitting the same corrupt value.
+                        let _ = WebEnv::set_storage::<()>(key, None).await;
+                        Ok((None, true))
+                    }
+                }
             }
 
             let storage_result = try_join!(
@@ -153,33 +164,11 @@ pub async fn initialize_runtime(emit_to_ui: js_sys::Function) -> Result<(), JsVa
                     dismissed_events_bucket,
                     remote_config_bucket,
                 )) => {
-                    let profile = profile.unwrap_or_default();
-                    let mut library = LibraryBucket::new(profile.uid(), vec![]);
-                    if let Some(recent_bucket) = recent_bucket {
-                        library.merge_bucket(recent_bucket);
-                    };
-                    if let Some(other_bucket) = other_bucket {
-                        library.merge_bucket(other_bucket);
-                    };
-                    let streams_bucket =
-                        streams_bucket.unwrap_or_else(|| StreamsBucket::new(profile.uid()));
-                    let content_settings_bucket = content_settings_bucket
-                        .filter(|bucket| bucket.uid == profile.uid())
-                        .unwrap_or(ContentSettingsBucket::new(profile.uid()));
-                    let stream_presets_bucket =
-                        stream_presets_bucket.unwrap_or(StreamPresetsBucket::new(profile.uid()));
-                    let server_urls_bucket =
-                        server_urls_bucket
-                            .unwrap_or(ServerUrlsBucket::new::<WebEnv>(profile.uid()));
-                    let notifications_bucket = notifications_bucket
-                        .unwrap_or(NotificationsBucket::new::<WebEnv>(profile.uid(), vec![]));
-                    let search_history_bucket =
-                        search_history_bucket.unwrap_or(SearchHistoryBucket::new(profile.uid()));
-                    let dismissed_events_bucket = dismissed_events_bucket
-                        .unwrap_or(DismissedEventsBucket::new(profile.uid()));
-                    let (model, effects) = WebModel::new(
+                    let recovered = assemble_recovered_buckets(
+                        init_recovered_keys,
                         profile,
-                        library,
+                        recent_bucket,
+                        other_bucket,
                         streams_bucket,
                         content_settings_bucket,
                         stream_presets_bucket,
@@ -188,10 +177,37 @@ pub async fn initialize_runtime(emit_to_ui: js_sys::Function) -> Result<(), JsVa
                         search_history_bucket,
                         dismissed_events_bucket,
                         remote_config_bucket,
+                        |uid| ServerUrlsBucket::new::<WebEnv>(uid),
+                        |uid| NotificationsBucket::new::<WebEnv>(uid, vec![]),
                     );
+                    if recovered.profile_recovered {
+                        for key in &recovered.mismatched_library_keys {
+                            let _ = WebEnv::set_storage::<()>(key, None).await;
+                        }
+                    }
+                    let (model, effects) = WebModel::new(
+                        recovered.profile,
+                        recovered.library,
+                        recovered.streams_bucket,
+                        recovered.content_settings_bucket,
+                        recovered.stream_presets_bucket,
+                        recovered.server_urls_bucket,
+                        recovered.notifications_bucket,
+                        recovered.search_history_bucket,
+                        recovered.dismissed_events_bucket,
+                        recovered.remote_config_bucket,
+                    );
+                    let mut initial_effects = effects.into_iter().collect::<Vec<_>>();
+                    if !recovered.recovered_keys.is_empty() {
+                        initial_effects.push(Effect::Msg(Box::new(Msg::Event(
+                            Event::StorageRecovered {
+                                keys: recovered.recovered_keys,
+                            },
+                        ))));
+                    }
                     let (runtime, rx) = Runtime::<WebEnv, _>::new(
                         model,
-                        effects.into_iter().collect::<Vec<_>>(),
+                        initial_effects,
                         1000,
                     );
                     WebEnv::exec_concurrent(rx.for_each(move |event| {
