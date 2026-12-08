@@ -1,24 +1,27 @@
-use std::borrow::Cow;
-
-use semver::Version;
-use serde::Serialize;
-use url::Url;
 #[cfg(feature = "wasm")]
-use {gloo_utils::format::JsValueSerdeExt, wasm_bindgen::JsValue};
-
-use stremio_core::deep_links::{StreamDeepLinks, VideoDeepLinks};
-use stremio_core::models::common::{Loadable, ResourceError, ResourceLoadable};
-use stremio_core::models::ctx::Ctx;
-use stremio_core::models::player::{stream_skips_server_proxy, Player, Selected as PlayerSelected};
-use stremio_core::models::streaming_server::StreamingServer;
-use stremio_core::types::{
-    addon::{ResourcePath, ResourceRequest},
-    resource::Stream as CoreStream,
-    streams::{ConvertedStreamSource, StreamItemState},
+use {
+    crate::model::deep_links_ext::DeepLinksExt,
+    gloo_utils::format::JsValueSerdeExt,
+    semver::Version,
+    serde::Serialize,
+    std::borrow::Cow,
+    stremio_core::deep_links::{StreamDeepLinks, VideoDeepLinks},
+    stremio_core::models::common::{Loadable, ResourceError, ResourceLoadable},
+    stremio_core::models::ctx::Ctx,
+    stremio_core::models::player::Player,
+    stremio_core::models::streaming_server::StreamingServer,
+    stremio_core::types::{
+        addon::{ResourcePath, ResourceRequest},
+        streams::StreamItemState,
+    },
+    url::Url,
+    wasm_bindgen::JsValue,
 };
 
-use crate::model::deep_links_ext::DeepLinksExt;
+use stremio_core::models::player::{stream_skips_server_proxy, Selected as PlayerSelected};
+use stremio_core::types::{resource::Stream as CoreStream, streams::ConvertedStreamSource};
 
+#[cfg(feature = "wasm")]
 mod model {
     use stremio_core::{
         runtime::EnvError,

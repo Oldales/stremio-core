@@ -53,22 +53,38 @@ pub mod model {
     #[cfg(feature = "wasm")]
     mod model;
 
+    #[cfg(feature = "wasm")]
     pub mod serialize_board_catalogs;
+    #[cfg(feature = "wasm")]
     pub mod serialize_calendar;
+    #[cfg(feature = "wasm")]
     pub mod serialize_catalogs_with_extra;
+    #[cfg(feature = "wasm")]
     pub mod serialize_continue_watching_preview;
+    #[cfg(feature = "wasm")]
     pub mod serialize_ctx;
+    #[cfg(feature = "wasm")]
     pub mod serialize_data_export;
+    #[cfg(feature = "wasm")]
     pub mod serialize_discover;
+    #[cfg(feature = "wasm")]
     pub mod serialize_installed_addons;
+    #[cfg(feature = "wasm")]
     pub mod serialize_library;
+    #[cfg(feature = "wasm")]
     pub mod serialize_live_tv_continue_watching;
+    #[cfg(feature = "wasm")]
     pub mod serialize_live_tv_guide;
+    #[cfg(feature = "wasm")]
     pub mod serialize_local_search;
+    #[cfg(feature = "wasm")]
     pub mod serialize_meta_details;
     pub mod serialize_player;
+    #[cfg(feature = "wasm")]
     pub mod serialize_profiles_manager;
+    #[cfg(feature = "wasm")]
     pub mod serialize_remote_addons;
+    #[cfg(feature = "wasm")]
     pub mod serialize_streaming_server;
 }
 

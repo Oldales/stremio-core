@@ -137,14 +137,13 @@ impl Env for TestEnv {
             .boxed_env()
     }
     fn get_storage<T: for<'de> Deserialize<'de> + 'static>(key: &str) -> TryEnvFuture<Option<T>> {
-        future::ok(
-            STORAGE
-                .read()
-                .unwrap()
-                .get(key)
-                .map(|data| serde_json::from_str(data).unwrap()),
-        )
-        .boxed_env()
+        let result = STORAGE
+            .read()
+            .unwrap()
+            .get(key)
+            .map(|data| serde_json::from_str(data).map_err(crate::runtime::EnvError::from))
+            .transpose();
+        future::ready(result).boxed_env()
     }
     fn set_storage<T: Serialize>(key: &str, value: Option<&T>) -> TryEnvFuture<()> {
         let mut storage = STORAGE.write().unwrap();

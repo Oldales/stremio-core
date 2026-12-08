@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn corrupt_profile_drops_all_other_users_buckets_and_preserves_uid_invariant() {
-        let user_uid: UID = Some("user_a".to_owned());
+        let user_uid: UID = Some(stremio_core::types::profile::UserId("user_a".to_owned()));
         let recent = LibraryBucket::new(user_uid.clone(), vec![sample_item("tt1")]);
         let other = LibraryBucket::new(user_uid.clone(), vec![sample_item("tt2")]);
         let streams = StreamsBucket::new(user_uid.clone());
