@@ -27,7 +27,6 @@ use crate::{
             Descriptor, Manifest, ManifestCatalog, ManifestExtra, ManifestResource,
             ResourcePath, ResourceRequest, ResourceResponse,
         },
-        api::APIRequest,
         library::{LibraryBucket, LibraryItem},
         profile::{Auth, AuthKey, GDPRConsent, Profile, User},
         resource::{
@@ -384,18 +383,37 @@ fn f3_profile_switch_isolation_and_addons_loading() {
     );
     assert!(ctx.profile.addons_loading);
 
-    // 3. AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
+    // 3. Stale AddonsAPIResult (previous generation) is ignored and keeps addons_loading = true.
+    let stale_gen = ctx.addons_generation.saturating_sub(1);
+    let stale_effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
+        &Msg::Internal(Internal::AddonsAPIResult {
+            auth_key: AuthKey("k_kids".to_owned()),
+            generation: stale_gen,
+            result: Ok(vec![adult_addon.clone()]),
+        }),
+    );
+    assert!(
+        ctx.profile.addons.is_empty(),
+        "Stale pull must not write addons"
+    );
+    assert!(
+        ctx.profile.addons_loading,
+        "Stale pull must not prematurely clear addons_loading"
+    );
+    assert!(!stale_effects.has_changed);
+
+    // 4. Matching AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
+    let current_gen = ctx.addons_generation;
     let effects = <Ctx as Update<TestEnv>>::update(
         &mut ctx,
-        &Msg::Internal(Internal::AddonsAPIResult(
-            APIRequest::AddonCollectionGet {
-                auth_key: AuthKey("k_kids".to_owned()),
-                update: true,
-            },
-            Err(crate::models::ctx::CtxError::Env(EnvError::Fetch(
+        &Msg::Internal(Internal::AddonsAPIResult {
+            auth_key: AuthKey("k_kids".to_owned()),
+            generation: current_gen,
+            result: Err(crate::models::ctx::CtxError::Env(EnvError::Fetch(
                 "offline".to_owned(),
             ))),
-        )),
+        }),
     );
     assert!(!ctx.profile.addons_loading);
     assert!(ctx.profile.addons_locked);
@@ -404,7 +422,32 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         "Clearing addons_loading on Err must emit NewState"
     );
 
-    // 4. Logout clears addons_loading.
+    // 5. Non-pull generation bump (PushAddonsToAPI) while addons_loading = true clears
+    // addons_loading and emits NewState so the superseded pull can never leave loading stuck.
+    ctx.profile.addons_loading = true;
+    let superseded_gen = ctx.addons_generation;
+    let push_effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
+        &Msg::Action(crate::runtime::msg::Action::Ctx(
+            crate::runtime::msg::ActionCtx::PushAddonsToAPI,
+        )),
+    );
+    assert!(!ctx.profile.addons_loading);
+    assert!(push_effects.has_changed);
+    assert!(ctx.addons_generation > superseded_gen);
+    let late_effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
+        &Msg::Internal(Internal::AddonsAPIResult {
+            auth_key: AuthKey("k_kids".to_owned()),
+            generation: superseded_gen,
+            result: Ok(vec![adult_addon]),
+        }),
+    );
+    assert!(ctx.profile.addons.is_empty());
+    assert!(!ctx.profile.addons_loading);
+    assert!(!late_effects.has_changed);
+
+    // 6. Logout clears addons_loading.
     ctx.profile.addons_loading = true;
     let _ = <Ctx as Update<TestEnv>>::update(&mut ctx, &Msg::Internal(Internal::Logout(false)));
     assert!(!ctx.profile.addons_loading);
