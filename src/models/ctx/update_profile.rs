@@ -610,13 +610,14 @@ pub fn update_profile<E: Env + 'static>(
             // on successful AddonsApi result, unlock the addons if they have been locked
             // on failed AddonsApi result, lock the addons
             let was_loading = profile.addons_loading;
+            let prev_locked = profile.addons_locked;
             profile.addons_loading = false;
             profile.addons_locked = result.is_err();
             let addons_locked_event = Event::UserAddonsLocked {
                 addons_locked: profile.addons_locked,
             };
             let addons_locked_effects = Effects::msg(Msg::Event(addons_locked_event)).unchanged();
-            let loading_effects = if was_loading {
+            let state_effects = if was_loading || profile.addons_locked != prev_locked {
                 Effects::none()
             } else {
                 Effects::none().unchanged()
@@ -624,7 +625,7 @@ pub fn update_profile<E: Env + 'static>(
 
             addons_locked_effects
                 .join(profile_effects)
-                .join(loading_effects)
+                .join(state_effects)
         }
         Msg::Internal(Internal::UserAPIResult {
             request: APIRequest::GetUser { auth_key },

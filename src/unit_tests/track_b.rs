@@ -364,6 +364,52 @@ fn f3_profile_switch_isolation_and_addons_loading() {
     let json = serde_json::to_string(&ctx.profile).unwrap();
     assert!(!json.contains("addonsLoading"));
 
+    // 1b. Addon mutations (Install/Upgrade/Uninstall) are rejected with UserAddonsAreLocked while
+    //     addons_loading = true — tested while adult_addon IS installed so Upgrade and Uninstall
+    //     actually hit the loading guard rather than AddonNotInstalled.
+    let gen_during_loading = ctx.addons_generation;
+    let second_addon = test_addon("https://second.test/manifest.json", "second");
+    let mut upgraded_adult = adult_addon.clone();
+    upgraded_adult.manifest.version = semver::Version::new(2, 0, 0);
+    for msg in [
+        Msg::Internal(Internal::InstallAddon {
+            addon: second_addon,
+            update_all_profiles: false,
+        }),
+        Msg::Action(crate::runtime::msg::Action::Ctx(
+            crate::runtime::msg::ActionCtx::UpgradeAddon(upgraded_adult),
+        )),
+        Msg::Internal(Internal::UninstallAddon {
+            addon: adult_addon.clone(),
+            update_all_profiles: false,
+        }),
+    ] {
+        let mut_effects = <Ctx as Update<TestEnv>>::update(&mut ctx, &msg);
+        assert!(ctx.profile.addons_loading);
+        assert_eq!(ctx.profile.addons, vec![adult_addon.clone()]);
+        assert_eq!(ctx.addons_generation, gen_during_loading);
+        assert!(!mut_effects.has_changed);
+        let saw_locked_error = mut_effects.into_iter().any(|effect| {
+            matches!(
+                effect,
+                crate::runtime::Effect::Msg(m)
+                    if matches!(
+                        *m,
+                        Msg::Event(crate::runtime::msg::Event::Error {
+                            error: crate::models::ctx::CtxError::Other(
+                                crate::models::ctx::OtherError::UserAddonsAreLocked
+                            ),
+                            ..
+                        })
+                    )
+            )
+        });
+        assert!(
+            saw_locked_error,
+            "Mutations during addons_loading must emit UserAddonsAreLocked"
+        );
+    }
+
     // 2. Different-uid switch (Adult -> Kids) clears addons immediately (no Adult->Kids leak)
     // and keeps addons_loading = true.
     let effects = <Ctx as Update<TestEnv>>::update(
@@ -408,30 +454,7 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         "Stale pull must not emit AddonsPulledFromAPI"
     );
 
-    // 4. Addon mutations (Install/Upgrade/Uninstall) are rejected while addons_loading = true
-    //    so a partial list cannot be pushed or marked settled before the switch pull resolves.
-    let gen_during_loading = ctx.addons_generation;
-    for msg in [
-        Msg::Internal(Internal::InstallAddon {
-            addon: adult_addon.clone(),
-            update_all_profiles: false,
-        }),
-        Msg::Action(crate::runtime::msg::Action::Ctx(
-            crate::runtime::msg::ActionCtx::UpgradeAddon(adult_addon.clone()),
-        )),
-        Msg::Internal(Internal::UninstallAddon {
-            addon: adult_addon.clone(),
-            update_all_profiles: false,
-        }),
-    ] {
-        let mut_effects = <Ctx as Update<TestEnv>>::update(&mut ctx, &msg);
-        assert!(ctx.profile.addons_loading);
-        assert!(ctx.profile.addons.is_empty());
-        assert_eq!(ctx.addons_generation, gen_during_loading);
-        assert!(!mut_effects.has_changed);
-    }
-
-    // 5. Matching AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
+    // 4. Matching AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
     let current_gen = ctx.addons_generation;
     let effects = <Ctx as Update<TestEnv>>::update(
         &mut ctx,
@@ -448,6 +471,22 @@ fn f3_profile_switch_isolation_and_addons_loading() {
     assert!(
         effects.has_changed,
         "Clearing addons_loading on Err must emit NewState"
+    );
+
+    // 4b. Subsequent Ok pull returning identical (empty) addons while addons_loading == false
+    //     flips addons_locked true -> false and MUST still emit has_changed = true for NewState.
+    let unlock_effects = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
+        &Msg::Internal(Internal::AddonsAPIResult {
+            auth_key: AuthKey("k_kids".to_owned()),
+            generation: current_gen,
+            result: Ok(vec![]),
+        }),
+    );
+    assert!(!ctx.profile.addons_locked);
+    assert!(
+        unlock_effects.has_changed,
+        "Flipping addons_locked true -> false must emit NewState even when addons are unchanged"
     );
 
     // 6. Non-pull generation bumps (PushAddonsToAPI and UserAPIResult overwrites) while
