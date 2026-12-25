@@ -85,9 +85,7 @@ pub fn update_profile<E: Env + 'static>(
         Msg::Action(Action::Ctx(ActionCtx::PushAddonsToAPI)) => match profile.auth_key() {
             Some(auth_key) => {
                 let effect = push_addons_to_api::<E>(profile.addons.to_owned(), auth_key);
-                let was_loading = profile.addons_loading;
-                profile.addons_loading = false;
-                *addons_generation += 1;
+                let was_loading = supersede_addons_pull(profile, addons_generation);
                 let effects = Effects::one(effect);
                 if was_loading {
                     effects
@@ -190,7 +188,7 @@ pub fn update_profile<E: Env + 'static>(
         }
 
         Msg::Action(Action::Ctx(ActionCtx::UpgradeAddon(addon))) => {
-            if profile.addons_locked || !can_manage_addons(profile) {
+            if profile.addons_locked || profile.addons_loading || !can_manage_addons(profile) {
                 return addon_upgrade_error_effects(addon, OtherError::UserAddonsAreLocked);
             }
 
@@ -213,8 +211,7 @@ pub fn update_profile<E: Env + 'static>(
                 return addon_upgrade_error_effects(addon, OtherError::AddonIsProtected);
             }
             addon.clone_into(&mut profile.addons[addon_position]);
-            profile.addons_loading = false;
-            *addons_generation += 1;
+            supersede_addons_pull(profile, addons_generation);
             let push_to_api_effects = match profile.auth_key() {
                 Some(auth_key) => {
                     Effects::one(push_addons_to_api::<E>(profile.addons.to_owned(), auth_key))
@@ -233,7 +230,7 @@ pub fn update_profile<E: Env + 'static>(
             addon,
             update_all_profiles,
         }) => {
-            if profile.addons_locked || !can_manage_addons(profile) {
+            if profile.addons_locked || profile.addons_loading || !can_manage_addons(profile) {
                 return addon_uninstall_error_effects(addon, OtherError::UserAddonsAreLocked);
             }
 
@@ -256,8 +253,7 @@ pub fn update_profile<E: Env + 'static>(
             if let Some(addon_position) = addon_position {
                 if !profile.addons[addon_position].flags.protected && !addon.flags.protected {
                     profile.addons.remove(addon_position);
-                    profile.addons_loading = false;
-                    *addons_generation += 1;
+                    supersede_addons_pull(profile, addons_generation);
 
                     // Remove stream related to this addon from the streams bucket
                     streams
@@ -294,8 +290,7 @@ pub fn update_profile<E: Env + 'static>(
                 let push_to_api_effects = match profile.auth_key() {
                     Some(auth_key) => {
                         let effect = uninstall_addon_all_profiles::<E>(addon.clone(), auth_key);
-                        profile.addons_loading = false;
-                        *addons_generation += 1;
+                        supersede_addons_pull(profile, addons_generation);
                         Effects::one(effect)
                     }
                     _ => Effects::none(),
@@ -463,7 +458,7 @@ pub fn update_profile<E: Env + 'static>(
             addon,
             update_all_profiles,
         }) => {
-            if profile.addons_locked || !can_manage_addons(profile) {
+            if profile.addons_locked || profile.addons_loading || !can_manage_addons(profile) {
                 return addon_install_error_effects(addon, OtherError::UserAddonsAreLocked);
             }
 
@@ -490,8 +485,7 @@ pub fn update_profile<E: Env + 'static>(
                     } else {
                         profile.addons.push(addon.to_owned());
                     };
-                    profile.addons_loading = false;
-                    *addons_generation += 1;
+                    supersede_addons_pull(profile, addons_generation);
                     let push_to_api_effects = match profile.auth_key() {
                         Some(auth_key) => {
                             if *update_all_profiles {
@@ -522,8 +516,7 @@ pub fn update_profile<E: Env + 'static>(
                 let push_to_api_effects = match profile.auth_key() {
                     Some(auth_key) => {
                         let effect = install_addon_all_profiles::<E>(addon.clone(), auth_key);
-                        profile.addons_loading = false;
-                        *addons_generation += 1;
+                        supersede_addons_pull(profile, addons_generation);
                         Effects::one(effect)
                     }
                     _ => Effects::none(),
@@ -633,14 +626,6 @@ pub fn update_profile<E: Env + 'static>(
                 .join(profile_effects)
                 .join(loading_effects)
         }
-        Msg::Internal(Internal::AddonsAPIResult { auth_key, .. })
-            if profile.auth_key() == Some(auth_key) =>
-        {
-            Effects::msg(Msg::Event(Event::AddonsPulledFromAPI {
-                transport_urls: vec![],
-            }))
-            .unchanged()
-        }
         Msg::Internal(Internal::UserAPIResult {
             request: APIRequest::GetUser { auth_key },
             result,
@@ -650,8 +635,7 @@ pub fn update_profile<E: Env + 'static>(
                 // Keep the current settings when there is no slot, tvOS restores them before the token login
                 (profile.settings, profile.inactive_settings) =
                     profile.settings_for(Some(&user.id), profile.settings.clone());
-                profile.addons_loading = false;
-                *addons_generation += 1;
+                supersede_addons_pull(profile, addons_generation);
                 profile.auth = Some(Auth {
                     key: auth_key.to_owned(),
                     user: user.to_owned(),
@@ -682,8 +666,7 @@ pub fn update_profile<E: Env + 'static>(
                         Effects::msg(Msg::Event(Event::UserPulledFromAPI { uid: profile.uid() }));
                     if *overwritten {
                         if profile.auth_key() != Some(auth_key) {
-                            profile.addons_loading = false;
-                            *addons_generation += 1;
+                            supersede_addons_pull(profile, addons_generation);
                         }
                         profile.auth = Some(Auth {
                             key: auth_key.clone(),
@@ -724,6 +707,13 @@ pub fn update_profile<E: Env + 'static>(
         },
         _ => Effects::none().unchanged(),
     }
+}
+
+fn supersede_addons_pull(profile: &mut Profile, addons_generation: &mut u64) -> bool {
+    let was_loading = profile.addons_loading;
+    profile.addons_loading = false;
+    *addons_generation += 1;
+    was_loading
 }
 
 fn can_manage_addons(profile: &Profile) -> bool {

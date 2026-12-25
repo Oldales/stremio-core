@@ -165,12 +165,9 @@ fn assert_pull_is_discarded_after(msgs: Vec<Msg>) {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        events,
-        vec![Event::AddonsPulledFromAPI {
-            transport_urls: vec![]
-        }],
-        "clients waiting for the pull are notified"
+    assert!(
+        events.is_empty(),
+        "stale pulls are silently discarded so bridge waiters wait for the active pull"
     );
 }
 

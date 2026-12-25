@@ -383,7 +383,8 @@ fn f3_profile_switch_isolation_and_addons_loading() {
     );
     assert!(ctx.profile.addons_loading);
 
-    // 3. Stale AddonsAPIResult (previous generation) is ignored and keeps addons_loading = true.
+    // 3. Stale AddonsAPIResult (previous generation) is silently discarded (no AddonsPulledFromAPI
+    //    event to wake bridge waiters early) and keeps addons_loading = true.
     let stale_gen = ctx.addons_generation.saturating_sub(1);
     let stale_effects = <Ctx as Update<TestEnv>>::update(
         &mut ctx,
@@ -402,8 +403,35 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         "Stale pull must not prematurely clear addons_loading"
     );
     assert!(!stale_effects.has_changed);
+    assert!(
+        stale_effects.into_iter().next().is_none(),
+        "Stale pull must not emit AddonsPulledFromAPI"
+    );
 
-    // 4. Matching AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
+    // 4. Addon mutations (Install/Upgrade/Uninstall) are rejected while addons_loading = true
+    //    so a partial list cannot be pushed or marked settled before the switch pull resolves.
+    let gen_during_loading = ctx.addons_generation;
+    for msg in [
+        Msg::Internal(Internal::InstallAddon {
+            addon: adult_addon.clone(),
+            update_all_profiles: false,
+        }),
+        Msg::Action(crate::runtime::msg::Action::Ctx(
+            crate::runtime::msg::ActionCtx::UpgradeAddon(adult_addon.clone()),
+        )),
+        Msg::Internal(Internal::UninstallAddon {
+            addon: adult_addon.clone(),
+            update_all_profiles: false,
+        }),
+    ] {
+        let mut_effects = <Ctx as Update<TestEnv>>::update(&mut ctx, &msg);
+        assert!(ctx.profile.addons_loading);
+        assert!(ctx.profile.addons.is_empty());
+        assert_eq!(ctx.addons_generation, gen_during_loading);
+        assert!(!mut_effects.has_changed);
+    }
+
+    // 5. Matching AddonsAPIResult Err clears addons_loading AND marks has_changed = true so NewState fires.
     let current_gen = ctx.addons_generation;
     let effects = <Ctx as Update<TestEnv>>::update(
         &mut ctx,
@@ -422,8 +450,9 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         "Clearing addons_loading on Err must emit NewState"
     );
 
-    // 5. Non-pull generation bump (PushAddonsToAPI) while addons_loading = true clears
-    // addons_loading and emits NewState so the superseded pull can never leave loading stuck.
+    // 6. Non-pull generation bumps (PushAddonsToAPI and UserAPIResult overwrites) while
+    //    addons_loading = true clear addons_loading via supersede_addons_pull, emit NewState,
+    //    and cause superseded pulls to be silently discarded.
     ctx.profile.addons_loading = true;
     let superseded_gen = ctx.addons_generation;
     let push_effects = <Ctx as Update<TestEnv>>::update(
@@ -440,14 +469,49 @@ fn f3_profile_switch_isolation_and_addons_loading() {
         &Msg::Internal(Internal::AddonsAPIResult {
             auth_key: AuthKey("k_kids".to_owned()),
             generation: superseded_gen,
-            result: Ok(vec![adult_addon]),
+            result: Ok(vec![adult_addon.clone()]),
         }),
     );
     assert!(ctx.profile.addons.is_empty());
     assert!(!ctx.profile.addons_loading);
     assert!(!late_effects.has_changed);
+    assert!(late_effects.into_iter().next().is_none());
 
-    // 6. Logout clears addons_loading.
+    // 6b. UserAPIResult overwritten with same uid + new auth_key clears addons_loading and bumps gen.
+    ctx.profile.addons_loading = true;
+    let prev_gen = ctx.addons_generation;
+    let same_uid_overwrite = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
+        &Msg::Internal(Internal::UserAPIResult {
+            request: crate::types::api::APIRequest::GetUser {
+                auth_key: AuthKey("k_kids_2".to_owned()),
+            },
+            result: Ok(test_user("kids_uid")),
+            overwritten: true,
+        }),
+    );
+    assert!(!ctx.profile.addons_loading);
+    assert!(same_uid_overwrite.has_changed);
+    assert!(ctx.addons_generation > prev_gen);
+
+    // 6c. UserAPIResult overwritten with different uid clears addons_loading and bumps gen.
+    ctx.profile.addons_loading = true;
+    let prev_gen = ctx.addons_generation;
+    let diff_uid_overwrite = <Ctx as Update<TestEnv>>::update(
+        &mut ctx,
+        &Msg::Internal(Internal::UserAPIResult {
+            request: crate::types::api::APIRequest::GetUser {
+                auth_key: AuthKey("k_other".to_owned()),
+            },
+            result: Ok(test_user("other_uid")),
+            overwritten: true,
+        }),
+    );
+    assert!(!ctx.profile.addons_loading);
+    assert!(diff_uid_overwrite.has_changed);
+    assert!(ctx.addons_generation > prev_gen);
+
+    // 7. Logout clears addons_loading.
     ctx.profile.addons_loading = true;
     let _ = <Ctx as Update<TestEnv>>::update(&mut ctx, &Msg::Internal(Internal::Logout(false)));
     assert!(!ctx.profile.addons_loading);
